@@ -1,0 +1,218 @@
+#include "dp_test.h"
+#include "dp_process.h"
+#include "tal_log.h"
+#include "tal_workq_service.h"
+#include "tal_sw_timer.h"
+#include "mqc_app.h"
+
+/* 所有 DP 共用一个节拍，App 下发不会重启定时器。 */
+#define DP_TEST_PERIOD_MS 10000u
+
+STATIC INT_T next_value(DP_PROP_TP_E type, INT_T current, INT_T max)
+{
+    if (type == PROP_BITMAP) {
+        /* 依次点亮每一位告警，轮完后清除全部。 */
+        return current == 0 ? 1 : (INT_T)(((UINT_T)current << 1) & (UINT_T)max);
+    }
+    /* 布尔在 0/1 间反转；枚举和数值递增至上限后归零。 */
+    return current == max ? 0 : current + 1;
+}
+
+/* DP1：总开关。 */
+OPERATE_RET dp_test_01_switch(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_SWITCH, next_value);
+}
+
+/* DP2：出水模式。 */
+OPERATE_RET dp_test_02_work_mode(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_WORK_MODE, next_value);
+}
+
+/* DP3：滤芯剩余天数。 */
+OPERATE_RET dp_test_03_filter_days(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_FILTER_DAYS, next_value);
+}
+
+/* DP4：清洗剩余天数。 */
+OPERATE_RET dp_test_04_pump_time(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_PUMP_TIME, next_value);
+}
+
+/* DP5：勿扰开关。 */
+OPERATE_RET dp_test_05_dnd(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_DND, next_value);
+}
+
+/* DP6：清洗重置状态（只上报，不执行重置）。 */
+OPERATE_RET dp_test_06_pump_reset(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_PUMP_RESET, next_value);
+}
+
+/* DP7：滤芯寿命设置。 */
+OPERATE_RET dp_test_07_filter_life(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_FILTER_LIFE, next_value);
+}
+
+/* DP8：清洗提醒时长。 */
+OPERATE_RET dp_test_08_time_clean(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_TIME_CLEAN, next_value);
+}
+
+/* DP10：剩余水量百分比。 */
+OPERATE_RET dp_test_10_water_left(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_WATER_LEFT, next_value);
+}
+
+/* DP22：单次饮水量事件。 */
+OPERATE_RET dp_test_22_water_intake(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_WATER_INTAKE, next_value);
+}
+
+/* DP23：故障告警位图。 */
+OPERATE_RET dp_test_23_fault(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_FAULT, next_value);
+}
+
+/* DP101：当日饮水量。 */
+OPERATE_RET dp_test_101_today_intake(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_TODAY_INTAKE, next_value);
+}
+
+/* DP102：剩余水量可用天数。 */
+OPERATE_RET dp_test_102_use_time(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_USE_TIME, next_value);
+}
+
+/* DP103：近 7 天平均饮水量。 */
+OPERATE_RET dp_test_103_week_avg(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_WEEK_AVG, next_value);
+}
+
+/* DP104：杀菌模式。 */
+OPERATE_RET dp_test_104_uv_mode(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_UV_MODE, next_value);
+}
+
+/* DP105：杀菌间隔。 */
+OPERATE_RET dp_test_105_uv_interval(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_UV_INTERVAL, next_value);
+}
+
+/* DP106：勿扰开始时间。 */
+OPERATE_RET dp_test_106_dnd_start(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_DND_START, next_value);
+}
+
+/* DP107：勿扰结束时间。 */
+OPERATE_RET dp_test_107_dnd_end(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_DND_END, next_value);
+}
+
+/* DP109：距上次更换滤芯的天数。 */
+OPERATE_RET dp_test_109_filter_age(VOID_T)
+{
+    return dp_advance_and_report(WATER_DP_FILTER_AGE, next_value);
+}
+
+typedef OPERATE_RET (*DP_TEST_FN)(VOID_T);
+
+/* 单项测试只在这个表里保留需要的函数，例如只保留 DP1 那一行。
+ * 不修改函数实现或 DP 定义；每 10 秒依次调用已启用的对象 DP；DP108 只在收到下发时回报。
+ */
+STATIC CONST struct {
+    WATER_DP_ID_E id;
+    DP_TEST_FN run;
+} sg_periodic_tests[] = {
+    // {WATER_DP_SWITCH, dp_test_01_switch},//测试通过
+    // {WATER_DP_WORK_MODE, dp_test_02_work_mode},//测试通过
+    // {WATER_DP_FILTER_DAYS, dp_test_03_filter_days},//测试通过
+    // {WATER_DP_DND, dp_test_05_dnd},//测试通过
+    // {WATER_DP_WATER_LEFT, dp_test_10_water_left},//测试通过
+    // {WATER_DP_FAULT, dp_test_23_fault},//测试通过
+    // {WATER_DP_TODAY_INTAKE, dp_test_101_today_intake},//测试通过
+    // {WATER_DP_USE_TIME, dp_test_102_use_time},//测试通过
+    // {WATER_DP_WEEK_AVG, dp_test_103_week_avg},//测试发现有时候平均值上传和显示数据不一样，后续在测
+    // {WATER_DP_UV_MODE, dp_test_104_uv_mode},//测试通过
+    // {WATER_DP_UV_INTERVAL, dp_test_105_uv_interval},//测试通过
+    // {WATER_DP_DND_START, dp_test_106_dnd_start},//测试通过
+    // {WATER_DP_DND_END, dp_test_107_dnd_end},//测试通过
+    // {WATER_DP_FILTER_AGE, dp_test_109_filter_age},//测试发现没有热更新，需要重新进入页面才看见最新的值
+
+    // {WATER_DP_PUMP_TIME, dp_test_04_pump_time},//不使用这个DP
+    // {WATER_DP_PUMP_RESET, dp_test_06_pump_reset},//不使用这个DP
+    // {WATER_DP_FILTER_LIFE, dp_test_07_filter_life},//不使用这个DP
+    // {WATER_DP_TIME_CLEAN, dp_test_08_time_clean},//不使用这个DP
+    // {WATER_DP_WATER_INTAKE, dp_test_22_water_intake},//不使用这个DP
+};
+
+STATIC VOID_T report_test_tick(VOID_T *arg)
+{
+    UINT_T i;
+    (void)arg;
+
+    /* 掉线只跳过本轮，不停止定时器，也不推进数值。 */
+    if (!get_mqc_conn_stat()) {
+        return;
+    }
+    for (i = 0; i < sizeof(sg_periodic_tests) / sizeof(sg_periodic_tests[0]); ++i) {
+        OPERATE_RET rt = sg_periodic_tests[i].run();
+        if (rt != OPRT_OK) {
+            TAL_PR_WARN("DP TEST id=%u report failed: %d", (UINT_T)sg_periodic_tests[i].id, rt);
+        }
+    }
+}
+
+STATIC VOID_T on_test_timer(TIMER_ID timer, VOID_T *arg)
+{
+    OPERATE_RET rt;
+    (void)timer;
+    (void)arg;
+    /* 定时器回调只投递任务，上报交给工作队列。 */
+    rt = tal_workq_schedule(WORKQ_SYSTEM, report_test_tick, NULL);
+    if (rt != OPRT_OK) {
+        TAL_PR_WARN("DP TEST work schedule failed: %d", rt);
+    }
+}
+
+VOID_T dp_test_start(VOID_T)
+{
+    STATIC TIMER_ID timer;
+    STATIC BOOL_T started;
+    OPERATE_RET rt;
+    /* 网络回调可能重复触发，重连时复用原来的周期。 */
+    if (started) {
+        return;
+    }
+    if (timer == NULL) {
+        rt = tal_sw_timer_create(on_test_timer, NULL, &timer);
+        if (rt != OPRT_OK) {
+            TAL_PR_WARN("DP TEST timer create failed: %d", rt);
+            return;
+        }
+    }
+    rt = tal_sw_timer_start(timer, DP_TEST_PERIOD_MS, TAL_TIMER_CYCLE);
+    started = rt == OPRT_OK;
+    if (started) {
+        TAL_PR_DEBUG("DP TEST periodic reporting started: %u ms", DP_TEST_PERIOD_MS);
+    } else {
+        TAL_PR_WARN("DP TEST timer start failed: %d", rt);
+    }
+}

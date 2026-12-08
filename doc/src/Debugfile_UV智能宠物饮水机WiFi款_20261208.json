@@ -1,0 +1,432 @@
+{
+    "Pro_Key": "ltglw5kpmemdhndq",
+    "Dp_Data": [
+        {
+            "attr": 1664,
+            "code": "switch",
+            "defaultValue": "",
+            "desc": "总开关",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_power2",
+            "id": 1,
+            "mode": "rw",
+            "name": "开关",
+            "property": {
+                "type": "bool"
+            },
+            "subType": "bool",
+            "type": "obj"
+        },
+        {
+            "attr": 1664,
+            "code": "work_mode",
+            "defaultValue": "Continuous",
+            "desc": "",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_mode",
+            "id": 2,
+            "mode": "rw",
+            "name": "出水模式",
+            "property": {
+                "range": [
+                    "Continuous",
+                    "Motion_Activated"
+                ],
+                "type": "enum"
+            },
+            "subType": "enum",
+            "type": "obj"
+        },
+        {
+            "attr": 1664,
+            "code": "filter_days",
+            "defaultValue": "",
+            "desc": "设备本地上报",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_time2",
+            "id": 3,
+            "mode": "ro",
+            "name": "滤芯可用天数",
+            "property": {
+                "max": 90,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "day"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 1664,
+            "code": "pump_time",
+            "defaultValue": "",
+            "desc": "设备上报剩余清洗天数",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_time",
+            "id": 4,
+            "mode": "ro",
+            "name": "清洗剩余天数",
+            "property": {
+                "max": 31,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "day"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 1664,
+            "code": "filter_reset",
+            "defaultValue": "false",
+            "desc": "",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_loop",
+            "id": 5,
+            "mode": "rw",
+            "name": "勿扰模式",
+            "property": {
+                "type": "bool"
+            },
+            "subType": "bool",
+            "type": "obj"
+        },
+        {
+            "attr": 1664,
+            "code": "pump_reset",
+            "defaultValue": "",
+            "desc": "",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_loop",
+            "id": 6,
+            "mode": "rw",
+            "name": "清洗重置",
+            "property": {
+                "type": "bool"
+            },
+            "subType": "bool",
+            "type": "obj"
+        },
+        {
+            "attr": 1760,
+            "code": "filter_life",
+            "defaultValue": "0",
+            "desc": "0表示关闭，不进行滤芯更换提醒，首页也不显示滤芯剩余天数",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_time2",
+            "id": 7,
+            "mode": "rw",
+            "name": "滤芯可用天数",
+            "property": {
+                "max": 90,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "day"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 1760,
+            "code": "time_clean",
+            "defaultValue": "",
+            "desc": "0表示关闭，不进行清洗提醒，首页也不显示清洗剩余天数",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_time3",
+            "id": 8,
+            "mode": "rw",
+            "name": "清洗提醒时长",
+            "property": {
+                "max": 31,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "day"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 1152,
+            "code": "water_left",
+            "defaultValue": "",
+            "desc": "适用于有精确计算的饮水机",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-dp_water",
+            "id": 10,
+            "mode": "ro",
+            "name": "剩余水量百分比",
+            "property": {
+                "max": 100,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "%"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 1152,
+            "code": "water_intake",
+            "defaultValue": "",
+            "desc": "上报宠物每次饮水量，后台会统计每天、每月、每年宠物饮水总量",
+            "editPermission": true,
+            "extContent": "{\"id\":22,\"trigger\":\"direct\"}",
+            "iconname": "icon-dp_water",
+            "id": 22,
+            "mode": "ro",
+            "name": "每次饮水量",
+            "property": {
+                "max": 2000,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "ml"
+            },
+            "subType": "value",
+            "trigger": "direct",
+            "type": "obj"
+        },
+        {
+            "attr": 1152,
+            "code": "fault",
+            "defaultValue": "0",
+            "desc": "Low_water_level：缺水提醒；\nfilter_replace：滤芯更换提醒；\nWater_tank_not_seated_properly：水仓未复位；\nUnusual_drinking_amount：饮水量异常；",
+            "editPermission": true,
+            "extContent": "",
+            "iconname": "icon-baojing",
+            "id": 23,
+            "mode": "ro",
+            "name": "故障告警",
+            "property": {
+                "label": [
+                    "Low_water_level",
+                    "filter_replace",
+                    "Water_tank_not_seated_properly",
+                    "Low_water_intake",
+                    "Low_water_pump_stop",
+                    "Excessive_water_intake"
+                ],
+                "maxlen": 6,
+                "type": "bitmap"
+            },
+            "scope": "fault",
+            "subType": "bitmap",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "water_once",
+            "defaultValue": "0",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_mode",
+            "id": 101,
+            "mode": "ro",
+            "name": "当日饮水量",
+            "property": {
+                "max": 1000000,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "ml"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "use_time",
+            "defaultValue": "0",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_time3",
+            "id": 102,
+            "mode": "ro",
+            "name": "剩余水量可用天数",
+            "property": {
+                "max": 360,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "day"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "water_total_1",
+            "defaultValue": "0",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-a_water",
+            "id": 103,
+            "mode": "ro",
+            "name": "最近7天平均饮水量",
+            "property": {
+                "max": 99999,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "ml"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "mode",
+            "defaultValue": "Scheduled",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_mode",
+            "id": 104,
+            "mode": "rw",
+            "name": "杀菌模式",
+            "property": {
+                "range": [
+                    "Scheduled",
+                    "Motion_Activated"
+                ],
+                "type": "enum"
+            },
+            "subType": "enum",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "energy_recovery_level",
+            "defaultValue": "40",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-Strong",
+            "id": 105,
+            "mode": "rw",
+            "name": "杀菌间隔（分钟）",
+            "property": {
+                "range": [
+                    "40",
+                    "60",
+                    "80",
+                    "100",
+                    "120"
+                ],
+                "type": "enum"
+            },
+            "subType": "enum",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "appointment_time",
+            "defaultValue": "0",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_time3",
+            "id": 106,
+            "mode": "rw",
+            "name": "勿扰开始时间",
+            "property": {
+                "max": 1440,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "min"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "sleep_end_time",
+            "defaultValue": "0",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_time3",
+            "id": 107,
+            "mode": "rw",
+            "name": "勿扰结束时间",
+            "property": {
+                "max": 1439,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "min"
+            },
+            "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "password_delete",
+            "defaultValue": "",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_rabbish",
+            "id": 108,
+            "mode": "rw",
+            "name": "更换滤芯",
+            "property": {
+                "maxlen": 128,
+                "type": "raw"
+            },
+            "subType": "raw",
+            "type": "raw"
+        },
+        {
+            "attr": 4096,
+            "code": "cbpa_filtertime_day",
+            "defaultValue": "0",
+            "desc": "",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-dp_time3",
+            "id": 109,
+            "mode": "ro",
+            "name": "上次更换滤芯距今:",
+            "property": {
+                "max": 366,
+                "min": 0,
+                "scale": 0,
+                "step": 1,
+                "type": "value",
+                "unit": "day"
+            },
+            "subType": "value",
+            "type": "obj"
+        }
+    ]
+}

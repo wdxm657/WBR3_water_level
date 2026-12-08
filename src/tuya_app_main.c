@@ -9,7 +9,9 @@
  *
  */
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "tuya_cloud_types.h"
 #include "tuya_svc_netmgr.h"
@@ -33,6 +35,10 @@
 
 #include "tal_uart.h"
 #include "dp_process.h"
+/* local.mk 检测到 src/dp_test.c 时自动定义此宏。 */
+#ifdef WATER_DP_TEST_PRESENT
+#include "dp_test.h"
+#endif
 #include "app_key.h"
 #include "app_led.h"
 
@@ -41,8 +47,8 @@
 ***********************************************************/
 
 #define PID         "ltglw5kpmemdhndq"
-#define UUID        "uuidfbdc62582ce50d78"
-#define AUTHKEY     "dsxRffK3cRgxC1qMEzGyKMZbQDAeDtwx"
+// #define UUID        "uuidfbdc62582ce50d78"
+// #define AUTHKEY     "dsxRffK3cRgxC1qMEzGyKMZbQDAeDtwx"
 
 /* The registration code here does not work, you need to apply for a new one.
  * https://developer.tuya.com/cn/docs/iot/lisence-management?id=Kb4qlem97idl0
@@ -144,25 +150,11 @@ STATIC VOID_T __soc_dev_status_changed_cb(IN CONST GW_STATUS_E status)
  */
 STATIC VOID_T __soc_dev_dp_query_cb(IN CONST TY_DP_QUERY_S *dp_qry)
 {
-    UINT32_T index = 0;
-
-    TAL_PR_DEBUG("SOC Rev DP Query Cmd");
-    if (dp_qry->cid != NULL) {
-        TAL_PR_ERR("soc not have cid.%s", dp_qry->cid);
+    /* 只处理本机 SoC 的查询；cid 非空表示子设备。 */
+    if (dp_qry == NULL || dp_qry->cid != NULL) {
+        return;
     }
-
-    if (dp_qry->cnt == 0) {
-        TAL_PR_DEBUG("soc rev all dp query");
-        respone_device_all_status();
-    } else {
-        TAL_PR_DEBUG("soc rev dp query cnt:%d", dp_qry->cnt);
-        for (index = 0; index < dp_qry->cnt; index++) {
-            TAL_PR_DEBUG("rev dp query:%d", dp_qry->dpid[index]);
-            // UserTODO
-        }
-    }
-
-    return;
+    dp_query_process(dp_qry->dpid, dp_qry->cnt);
 }
 
 /**
@@ -177,6 +169,7 @@ STATIC VOID_T __soc_dev_obj_dp_cmd_cb(IN CONST TY_RECV_OBJ_DP_S *dp)
 
     TAL_PR_DEBUG("SOC Rev DP Obj Cmd t1:%d t2:%d CNT:%u", dp->cmd_tp, dp->dtt_tp, dp->dps_cnt);
 
+    /* 回调只转发；校验、状态更新和回报由 DP 模块负责。 */
     dp_obj_process(dp->dps, dp->dps_cnt);
 
     return;
@@ -193,6 +186,7 @@ STATIC VOID_T __soc_dev_raw_dp_cmd_cb(IN CONST TY_RECV_RAW_DP_S *dp)
 {
     TAL_PR_DEBUG("SOC Rev DP Raw Cmd t1:%d t2:%d dpid:%d len:%u", dp->cmd_tp, dp->dtt_tp, dp->dpid, dp->len);
 
+    /* Raw DP 按实际字节长度转发，不按字符串处理。 */
     dp_raw_process(dp->dpid, dp->data, dp->len);
 
     return;
@@ -221,25 +215,21 @@ STATIC VOID_T __soc_dev_reset_inform_cb(GW_RESET_TYPE_E type)
 STATIC OPERATE_RET __soc_dev_net_status_cb(VOID *data)
 {
     STATIC BOOL_T s_syn_all_status = FALSE;
+    OPERATE_RET rt;
 
-    TAL_PR_DEBUG("network status changed!");
-    if (tuya_svc_netmgr_linkage_is_up(LINKAGE_TYPE_DEFAULT)) {
-        TAL_PR_DEBUG("linkage status changed, current status is up");
-        if (get_mqc_conn_stat()) {
-            TAL_PR_DEBUG("mqtt is connected!");
-
-            if (FALSE == s_syn_all_status) {
-                upload_device_all_status();
-                s_syn_all_status = TRUE;
-            }
-            // UserTODO
-        }
-    } else {
-        TAL_PR_DEBUG("linkage status changed, current status is down");
-
-        // UserTODO
+    if (!tuya_svc_netmgr_linkage_is_up(LINKAGE_TYPE_DEFAULT) || !get_mqc_conn_stat()) {
+        /* 断开后清除同步标记，恢复连接时重新上报快照。 */
+        s_syn_all_status = FALSE;
+        return OPRT_OK;
     }
-
+#ifdef WATER_DP_TEST_PRESENT
+    /* 首次 MQTT 就绪后启动周期上报；删除源码后不再调用。 */
+    dp_test_start();
+#endif
+    if (!s_syn_all_status) {
+        TUYA_CALL_ERR_RETURN(dp_sync_state());
+        s_syn_all_status = TRUE;
+    }
     return OPRT_OK;
 }
 
@@ -362,6 +352,8 @@ OPERATE_RET __soc_device_init(VOID_T)
     ty_subscribe_event(EVENT_LINK_UP, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     ty_subscribe_event(EVENT_LINK_DOWN, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     ty_subscribe_event(EVENT_MQTT_CONNECTED, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
+    /* Wi-Fi 仍在线而 MQTT 单独断开时，也要更新同步状态。 */
+    ty_subscribe_event(EVENT_MQTT_DISCONNECTED, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     
 #if (defined(UUID) && defined(AUTHKEY))
 #ifndef ENABLE_KV_FILE
@@ -438,6 +430,29 @@ OPERATE_RET __soc_device_init(VOID_T)
     return 0;
 }
 
+/* 设为 0 可恢复 SDK 的 [lr:0x...] 串口日志。保留全局 DEBUG 级别，
+ * 这样本项目带文件名、行号的 DP 调试日志仍可查看。
+ */
+#define APP_HIDE_SDK_LR_LOG 1
+
+#if APP_HIDE_SDK_LR_LOG
+STATIC VOID_T app_log_output(CONST CHAR_T *line)
+{
+    CONST CHAR_T *header_end;
+    if (line == NULL) {
+        return;
+    }
+    /* SDK 的日志头格式为 [时间 ty 级别][lr:0x...]。
+     * 只检查第一个日志头之后的位置，不误过滤正文中的同名文本。
+     */
+    header_end = line[0] == '[' ? strchr(line, ']') : NULL;
+    if (header_end != NULL && strncmp(header_end + 1, "[lr:0x", sizeof("[lr:0x") - 1) == 0) {
+        return;
+    }
+    printf("%s", line);
+}
+#endif
+
 STATIC VOID_T user_main(VOID_T)
 {
     OPERATE_RET rt = OPRT_OK;
@@ -456,6 +471,11 @@ STATIC VOID_T user_main(VOID_T)
     TUYA_CALL_ERR_LOG(tuya_iot_init_params(NULL, &init_param));
 #endif
 
+#if APP_HIDE_SDK_LR_LOG
+    /* SDK 已在初始化时注册 def_output；用同名回调替换默认串口输出。 */
+    TUYA_CALL_ERR_LOG(tal_log_add_output_term("def_output", app_log_output));
+#endif
+
     TAL_PR_NOTICE("sdk_info:%s", tuya_iot_get_sdk_info());                        /* print SDK information */
     TAL_PR_NOTICE("name:%s:%s", APP_BIN_NAME, USER_SW_VER);                       /* print the firmware name and version */
     TAL_PR_NOTICE("firmware compiled at %s %s", __DATE__, __TIME__);              /* print firmware compilation time */
@@ -465,6 +485,12 @@ STATIC VOID_T user_main(VOID_T)
 
     /* Initialization device */
     TAL_PR_DEBUG("device_init in");
+    /* 先初始化 DP 状态锁，再注册可能收到下发的 SDK 回调。 */
+    rt = dp_process_init();
+    if (rt != OPRT_OK) {
+        TAL_PR_ERR("water DP init failed: %d", rt);
+        return;
+    }
     TUYA_CALL_ERR_LOG(__soc_device_init());
 
     return;

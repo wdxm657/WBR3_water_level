@@ -19,6 +19,11 @@ endif
 
 # 模块对外CFLAGS：其他组件编译时可感知到
 LOCAL_TUYA_SDK_CFLAGS := -DUSER_SW_VER=\"$(APP_VER)\" -DAPP_BIN_NAME=\"$(APP_NAME)\"
+# 自动检测周期上报源码：文件存在时向编译器传入 -DWATER_DP_TEST_PRESENT。
+# 不需要手动配置宏；删除该文件并干净重编后，不再编译周期上报入口。
+ifneq ($(wildcard $(LOCAL_PATH)/src/dp_test.c),)
+LOCAL_TUYA_SDK_CFLAGS += -DWATER_DP_TEST_PRESENT
+endif
 
 # 模块源代码
 LOCAL_SRC_FILES := $(shell find $(LOCAL_PATH)/src -name "*.c" -o -name "*.cpp" -o -name "*.cc")

@@ -13,7 +13,6 @@
 #include "tkl_gpio.h"
 #include "tal_thread.h"
 #include "app_led.h"
-#include "dp_process.h"
 #include "tuya_svc_netmgr.h"
 
 /***********************************************************
@@ -74,7 +73,7 @@ LED_STATUS_E get_led_status(void)
 }
 
 /**
- * @brief Blinking LED when WiFi is in a wiring state
+ * @brief LED 仅根据配网状态闪烁，不读取或控制任何 DP
  *
  * @param[in] args: blink interval
  * @return none
@@ -84,8 +83,8 @@ STATIC VOID_T status_display_task(VOID_T *args)
     for(;;) {
         GW_WORK_STAT_T stat = get_gw_active();
         BOOL_T network_is_connected = tuya_svc_netmgr_linkage_is_up(LINKAGE_TYPE_DEFAULT);
-        TAL_PR_DEBUG("network_is_connected: %d", network_is_connected);
-        if (network_is_connected == 0 && stat != ACTIVATED) { // network is not connected and not activated
+        TAL_PR_DEBUG("network_is_connected2: %d", network_is_connected);
+        if (network_is_connected == 0 && stat != ACTIVATED) { // 未联网且未激活时闪烁，提示设备待配网
             set_led_status(LED_ON);
             tal_system_sleep(1000);
             set_led_status(LED_OFF);

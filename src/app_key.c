@@ -19,8 +19,6 @@
 #include "tuya_iot_base_api.h"
 #endif
 #include "app_key.h"
-#include "app_led.h"
-#include "dp_process.h"
 
 /***********************************************************
 ************************macro define************************
@@ -89,16 +87,15 @@ STATIC VOID_T app_key_task(VOID_T *args)
                 }
             }
 
-            if (timer_end - time_start > 50) {
+            if (timer_end - time_start >= LONE_PRESS_TIME) {
+                /* 长按解绑后等待松手，避免同一次按住反复触发解绑。 */
+                while (TUYA_GPIO_LEVEL_LOW == read_level) {
+                    tal_system_sleep(30);
+                    tkl_gpio_read(sg_key_pin_id, &read_level);
+                }
+            } else if (timer_end - time_start > 50) {
+                /* 短按只记录本地事件，不控制设备开关，也不上报 DP。 */
                 TAL_PR_DEBUG("normal press");
-                /* normal press */
-                if (get_led_status()) {
-                    set_led_status(LED_OFF);
-                    upload_device_switch_status(FALSE);
-                }
-                else {
-                    upload_device_switch_status(TRUE);
-                }
             } else {
                 TAL_PR_DEBUG("time too short");
             }
