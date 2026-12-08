@@ -41,8 +41,8 @@
 ***********************************************************/
 
 #define PID         "ltglw5kpmemdhndq"
-#define UUID        "uuid8c979a2cea91955c"
-#define AUTHKEY     "8TxpnLMkuovxRtlh5TfICLipjzZKnc07"
+#define UUID        "uuidfbdc62582ce50d78"
+#define AUTHKEY     "dsxRffK3cRgxC1qMEzGyKMZbQDAeDtwx"
 
 /* The registration code here does not work, you need to apply for a new one.
  * https://developer.tuya.com/cn/docs/iot/lisence-management?id=Kb4qlem97idl0
