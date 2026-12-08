@@ -40,7 +40,7 @@
 ************************macro define************************
 ***********************************************************/
 
-#define PID         "uiiyltkjmkhwumga"
+#define PID         "ltglw5kpmemdhndq"
 #define UUID        "uuid8c979a2cea91955c"
 #define AUTHKEY     "8TxpnLMkuovxRtlh5TfICLipjzZKnc07"
 
@@ -51,8 +51,8 @@
 // #define AUTHKEY  "WEHAxxxxxxxxxxxxxxxxxxxxxxxxVVkf"
 
 /* network button, LED pin */
-#define KEY_PIN 7
-#define LED_PIN 17
+#define KEY_PIN 18
+#define LED_PIN 19
 
 /***********************************************************
 ***********************typedef define***********************
