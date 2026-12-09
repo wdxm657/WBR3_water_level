@@ -62,6 +62,10 @@
 #define APP_UART0_TEST_ENABLE 1
 #endif
 
+#if APP_UART0_TEST_ENABLE
+#include "dp_test.h"
+#endif
+
 /***********************************************************
 ***********************typedef define***********************
 ***********************************************************/
@@ -270,8 +274,11 @@ STATIC VOID uart0_test_task(VOID_T *arg)
 
     for (;;) {
         /* 非阻塞读取。在没有数据时让出 CPU，收到数据则继续读出缓存。 */
-        if (app_uart0_read("TEST UART0", buf, sizeof(buf)) == 0) {
+        UINT_T len = app_uart0_read("TEST UART0", buf, sizeof(buf));
+        if (len == 0) {
             tal_system_sleep(20);
+        } else {
+            dp_test_uart_receive(buf, len);
         }
     }
 }
@@ -293,6 +300,8 @@ STATIC OPERATE_RET uart0_test_start(VOID_T)
     rt = tal_thread_create_and_start(&thread, NULL, NULL, uart0_test_task, NULL, &cfg);
     if (rt != OPRT_OK) {
         tal_uart_deinit(TUYA_UART_NUM_0);
+    } else {
+        TAL_PR_NOTICE("TEST UART0 DP protocol ready: DP <id> <value>");
     }
     return rt;
 }

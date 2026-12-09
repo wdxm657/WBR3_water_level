@@ -22,4 +22,7 @@ OPERATE_RET set_dnd_start(INT_T value); /* DP106：勿扰开始时间，0～1440
 OPERATE_RET set_dnd_end(INT_T value); /* DP107：勿扰结束时间，0～1439 分钟。 */
 OPERATE_RET set_filter_age(INT_T value); /* DP109：距上次更换滤芯的天数，0～366。 */
 
+/* 由 UART0 测试任务按接收片段调用，内部组装以 LF 结束的命令。 */
+VOID_T dp_test_uart_receive(CONST BYTE_T *data, UINT_T len);
+
 #endif
