@@ -25,6 +25,7 @@
 #include "tuya_ws_db.h"
 
 #include "tal_system.h"
+#include "tal_thread.h"
 #include "tal_log.h"
 #include "base_event.h"
 #include "mf_test.h"
@@ -35,10 +36,6 @@
 
 #include "tal_uart.h"
 #include "dp_process.h"
-/* local.mk 检测到 src/dp_test.c 时自动定义此宏。 */
-#ifdef WATER_DP_TEST_PRESENT
-#include "dp_test.h"
-#endif
 #include "app_key.h"
 #include "app_led.h"
 
@@ -59,6 +56,11 @@
 /* network button, LED pin */
 #define KEY_PIN 18
 #define LED_PIN 19
+
+/* 1：独占 UART0 做连续接收测试，跳过 MF；0：恢复原有 MF 初始化流程。 */
+#ifndef APP_UART0_TEST_ENABLE
+#define APP_UART0_TEST_ENABLE 1
+#endif
 
 /***********************************************************
 ***********************typedef define***********************
@@ -222,10 +224,6 @@ STATIC OPERATE_RET __soc_dev_net_status_cb(VOID *data)
         s_syn_all_status = FALSE;
         return OPRT_OK;
     }
-#ifdef WATER_DP_TEST_PRESENT
-    /* 首次 MQTT 就绪后启动周期上报；删除源码后不再调用。 */
-    dp_test_start();
-#endif
     if (!s_syn_all_status) {
         TUYA_CALL_ERR_RETURN(dp_sync_state());
         s_syn_all_status = TRUE;
@@ -233,27 +231,76 @@ STATIC OPERATE_RET __soc_dev_net_status_cb(VOID *data)
     return OPRT_OK;
 }
 
-/**
- * @brief mf uart init
- *
- * @param[in] baud: Baud rate
- * @param[in] bufsz: uart receive buffer size
- *
- * @return none
- */
-VOID mf_uart_init_callback(UINT_T baud, UINT_T bufsz)
+/* 串口测试和 MF 共用 8N1 配置；MF 仍使用 SDK 传入的波特率。 */
+STATIC OPERATE_RET app_uart0_init(UINT_T baud, UINT_T bufsz)
 {
-    TAL_UART_CFG_T cfg;
-    memset(&cfg, 0, sizeof(TAL_UART_CFG_T));
+    TAL_UART_CFG_T cfg = {0};
     cfg.base_cfg.baudrate = baud;
     cfg.base_cfg.databits = TUYA_UART_DATA_LEN_8BIT;
     cfg.base_cfg.parity = TUYA_UART_PARITY_TYPE_NONE;
     cfg.base_cfg.stopbits = TUYA_UART_STOP_LEN_1BIT;
     cfg.rx_buffer_size = bufsz;
+    return tal_uart_init(TUYA_UART_NUM_0, &cfg);
+}
 
-    tal_uart_init(TUYA_UART_NUM_0, &cfg);
+STATIC UINT_T app_uart0_read(CONST CHAR_T *name, BYTE_T *buf, UINT_T len)
+{
+    INT_T ret = tal_uart_read(TUYA_UART_NUM_0, buf, len);
+    if (ret < 0) {
+        TAL_PR_WARN("%s read failed: %d", name, ret);
+        return 0;
+    }
+    if (ret > 0) {
+        /* 按实际接收长度打印二进制数据，每次预览最多 32 字节。 */
+        UINT_T preview = (UINT_T)ret > 32u ? 32u : (UINT_T)ret;
+        TAL_PR_NOTICE("%s RX len=%u preview=%u", name, (UINT_T)ret, preview);
+        TAL_PR_HEXDUMP_NOTICE(name, buf, preview);
+    }
+    return (UINT_T)ret;
+}
 
-    return;
+#if APP_UART0_TEST_ENABLE
+#define APP_UART0_TEST_BAUD 115200u
+#define APP_UART0_TEST_RX_BUF 1024u
+
+STATIC VOID uart0_test_task(VOID_T *arg)
+{
+    BYTE_T buf[32];
+    (void)arg;
+
+    for (;;) {
+        /* 非阻塞读取。在没有数据时让出 CPU，收到数据则继续读出缓存。 */
+        if (app_uart0_read("TEST UART0", buf, sizeof(buf)) == 0) {
+            tal_system_sleep(20);
+        }
+    }
+}
+
+STATIC OPERATE_RET uart0_test_start(VOID_T)
+{
+    STATIC THREAD_HANDLE thread;
+    THREAD_CFG_T cfg = {
+        .thrdname = "uart0_test",
+        .priority = THREAD_PRIO_6,
+        .stackDepth = 4096,
+    };
+    OPERATE_RET rt = app_uart0_init(APP_UART0_TEST_BAUD, APP_UART0_TEST_RX_BUF);
+    TAL_PR_NOTICE("TEST UART0 init baud=%u rx_buf=%u rt=%d",
+                  APP_UART0_TEST_BAUD, APP_UART0_TEST_RX_BUF, rt);
+    if (rt != OPRT_OK) {
+        return rt;
+    }
+    rt = tal_thread_create_and_start(&thread, NULL, NULL, uart0_test_task, NULL, &cfg);
+    if (rt != OPRT_OK) {
+        tal_uart_deinit(TUYA_UART_NUM_0);
+    }
+    return rt;
+}
+#else
+VOID mf_uart_init_callback(UINT_T baud, UINT_T bufsz)
+{
+    OPERATE_RET rt = app_uart0_init(baud, bufsz);
+    TAL_PR_NOTICE("MF UART0 init baud=%u rx_buf=%u rt=%d", baud, bufsz, rt);
 }
 
 /**
@@ -265,7 +312,8 @@ VOID mf_uart_init_callback(UINT_T baud, UINT_T bufsz)
  */
 VOID mf_uart_free_callback(VOID)
 {
-    tal_uart_deinit(TUYA_UART_NUM_0);
+    OPERATE_RET rt = tal_uart_deinit(TUYA_UART_NUM_0);
+    TAL_PR_NOTICE("MF UART0 deinit rt=%d", rt);
     return;
 }
 
@@ -293,7 +341,7 @@ VOID mf_uart_send_callback(IN BYTE_T *data, IN CONST UINT_T len)
  */
 UINT_T mf_uart_recv_callback(OUT BYTE_T *buf, IN CONST UINT_T len)
 {
-    return tal_uart_read(TUYA_UART_NUM_0, buf, len);
+    return app_uart0_read("MF UART0", buf, len);
 }
 
 /**
@@ -338,6 +386,8 @@ VOID mf_user_enter_mf_callback(VOID)
     return ;
 }
 
+#endif /* APP_UART0_TEST_ENABLE */
+
 /**
  * @brief SOC device initialization
  *
@@ -355,7 +405,10 @@ OPERATE_RET __soc_device_init(VOID_T)
     /* Wi-Fi 仍在线而 MQTT 单独断开时，也要更新同步状态。 */
     ty_subscribe_event(EVENT_MQTT_DISCONNECTED, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     
-#if (defined(UUID) && defined(AUTHKEY))
+#if APP_UART0_TEST_ENABLE
+    /* UART0 由测试任务接管，避免与产测线程同时读同一串口。 */
+    TUYA_CALL_ERR_RETURN(uart0_test_start());
+#elif (defined(UUID) && defined(AUTHKEY))
 #ifndef ENABLE_KV_FILE
     ws_db_init_mf();
 #endif

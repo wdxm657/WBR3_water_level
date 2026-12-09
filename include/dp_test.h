@@ -3,31 +3,23 @@
 
 #include "tuya_cloud_types.h"
 
-/* MQTT 就绪时调用；仅启动一次 10 秒周期上报定时器。 */
-VOID_T dp_test_start(VOID_T);
-
-
-/* 每个函数只推进并上报对应的一个对象 DP，请在 MQTT 就绪的任务上下文调用。
- * DP108 不周期发送，通过 App 下发 Raw 验证原样回报。
+/* MQTT 就绪后可直接调用；每次只上报传入的值，没有定时器。
+ * 越界值返回 OPRT_INVALID_PARM；枚举参数是产品 JSON 中的下标。
+ * DP110 由 App 下发 true 触发，重报 DP3、DP109 并回报 false。
  */
-OPERATE_RET dp_test_01_switch(VOID_T); /* 总开关 */
-OPERATE_RET dp_test_02_work_mode(VOID_T); /* 出水模式 */
-OPERATE_RET dp_test_03_filter_days(VOID_T); /* 滤芯剩余天数 */
-OPERATE_RET dp_test_04_pump_time(VOID_T); /* 清洗剩余天数 */
-OPERATE_RET dp_test_05_dnd(VOID_T); /* 勿扰开关 */
-OPERATE_RET dp_test_06_pump_reset(VOID_T); /* 清洗重置状态（只上报，不执行重置） */
-OPERATE_RET dp_test_07_filter_life(VOID_T); /* 滤芯寿命设置 */
-OPERATE_RET dp_test_08_time_clean(VOID_T); /* 清洗提醒时长 */
-OPERATE_RET dp_test_10_water_left(VOID_T); /* 剩余水量百分比 */
-OPERATE_RET dp_test_22_water_intake(VOID_T); /* 单次饮水量事件 */
-OPERATE_RET dp_test_23_fault(VOID_T); /* 故障告警位图 */
-OPERATE_RET dp_test_101_today_intake(VOID_T); /* 当日饮水量 */
-OPERATE_RET dp_test_102_use_time(VOID_T); /* 剩余水量可用天数 */
-OPERATE_RET dp_test_103_week_avg(VOID_T); /* 近 7 天平均饮水量 */
-OPERATE_RET dp_test_104_uv_mode(VOID_T); /* 杀菌模式 */
-OPERATE_RET dp_test_105_uv_interval(VOID_T); /* 杀菌间隔 */
-OPERATE_RET dp_test_106_dnd_start(VOID_T); /* 勿扰开始时间 */
-OPERATE_RET dp_test_107_dnd_end(VOID_T); /* 勿扰结束时间 */
-OPERATE_RET dp_test_109_filter_age(VOID_T); /* 距上次更换滤芯的天数 */
+OPERATE_RET set_power_value(INT_T value); /* DP1：总开关，0 关 / 1 开。 */
+OPERATE_RET set_work_mode(INT_T value); /* DP2：出水模式，0 持续 / 1 感应。 */
+OPERATE_RET set_remain_days(INT_T value); /* DP3：滤芯剩余天数，0～90。 */
+OPERATE_RET set_dnd_mode(INT_T value); /* DP5：勿扰开关，0 关 / 1 开。 */
+OPERATE_RET set_water_left(INT_T value); /* DP10：剩余水量百分比，0～100。 */
+OPERATE_RET set_fault_bitmap(INT_T value); /* DP23：故障位图，0～0x3F。 */
+OPERATE_RET set_today_intake(INT_T value); /* DP101：当日饮水量，0～1000000 mL。 */
+OPERATE_RET set_use_time(INT_T value); /* DP102：剩余水量可用天数，0～360。 */
+OPERATE_RET set_week_avg(INT_T value); /* DP103：近 7 天平均饮水量，0～99999 mL。 */
+OPERATE_RET set_uv_mode(INT_T value); /* DP104：杀菌模式，传枚举下标 0～1。 */
+OPERATE_RET set_uv_interval(INT_T value); /* DP105：杀菌间隔，传枚举下标 0～4，对应 40/60/80/100/120 分钟。 */
+OPERATE_RET set_dnd_start(INT_T value); /* DP106：勿扰开始时间，0～1440 分钟。 */
+OPERATE_RET set_dnd_end(INT_T value); /* DP107：勿扰结束时间，0～1439 分钟。 */
+OPERATE_RET set_filter_age(INT_T value); /* DP109：距上次更换滤芯的天数，0～366。 */
 
 #endif

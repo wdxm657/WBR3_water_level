@@ -390,24 +390,6 @@
         },
         {
             "attr": 4096,
-            "code": "password_delete",
-            "defaultValue": "",
-            "desc": "",
-            "editPermission": false,
-            "extContent": "",
-            "iconname": "icon-dp_rabbish",
-            "id": 108,
-            "mode": "rw",
-            "name": "更换滤芯",
-            "property": {
-                "maxlen": 128,
-                "type": "raw"
-            },
-            "subType": "raw",
-            "type": "raw"
-        },
-        {
-            "attr": 4096,
             "code": "cbpa_filtertime_day",
             "defaultValue": "0",
             "desc": "",
@@ -426,6 +408,23 @@
                 "unit": "day"
             },
             "subType": "value",
+            "type": "obj"
+        },
+        {
+            "attr": 4096,
+            "code": "geofence_switch",
+            "defaultValue": "false",
+            "desc": "点击按钮下发 true；设备重新上报 DP3、DP109，并将该开关回报为 false，便于下次触发。",
+            "editPermission": false,
+            "extContent": "",
+            "iconname": "icon-fangzi1",
+            "id": 110,
+            "mode": "rw",
+            "name": "更换滤芯",
+            "property": {
+                "type": "bool"
+            },
+            "subType": "bool",
             "type": "obj"
         }
     ]

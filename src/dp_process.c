@@ -2,13 +2,9 @@
 #include "tuya_iot_com_api.h"
 #include "tal_log.h"
 #include "tal_mutex.h"
-#include "tal_memory.h"
-#include "tal_workq_service.h"
 
-#define FILTER_REPLACE_RAW_MAX 128u
-
-/* 区分可写设置、只读遥测、一次性动作和不缓存的上报事件。 */
-typedef enum { DP_SETTING, DP_TELEMETRY, DP_ACTION, DP_EVENT } DP_ROLE_E;
+/* 区分可写设置、只读遥测和一次性动作。 */
+typedef enum { DP_SETTING, DP_TELEMETRY, DP_ACTION } DP_ROLE_E;
 
 typedef struct {
     WATER_DP_ID_E id;
@@ -17,20 +13,15 @@ typedef struct {
     INT_T max;
 } DP_SPEC_T;
 
-/* 依据 Debugfile_UV智能宠物饮水机WiFi款_20261208.json 定义对象 DP。
- * 标量下限均为 0；枚举上限是下标，不是枚举名称或字面数值。DP108 为 Raw，单独处理。
+/* 依据 Debugfile_UV智能宠物饮水机WiFi款_20261209.json 定义对象 DP。
+ * 标量下限均为 0；枚举上限是下标，不是枚举名称或字面数值。
  */
 #define DP_SPECS(X) \
     X(WATER_DP_SWITCH,       PROP_BOOL,   DP_SETTING,   1) \
     X(WATER_DP_WORK_MODE,    PROP_ENUM,   DP_SETTING,   1) \
     X(WATER_DP_FILTER_DAYS,  PROP_VALUE,  DP_TELEMETRY, 90) \
-    X(WATER_DP_PUMP_TIME,    PROP_VALUE,  DP_TELEMETRY, 31) \
     X(WATER_DP_DND,          PROP_BOOL,   DP_SETTING,   1) \
-    X(WATER_DP_PUMP_RESET,   PROP_BOOL,   DP_ACTION,    1) \
-    X(WATER_DP_FILTER_LIFE,  PROP_VALUE,  DP_SETTING,   90) \
-    X(WATER_DP_TIME_CLEAN,   PROP_VALUE,  DP_SETTING,   31) \
     X(WATER_DP_WATER_LEFT,   PROP_VALUE,  DP_TELEMETRY, 100) \
-    X(WATER_DP_WATER_INTAKE, PROP_VALUE,  DP_EVENT,     2000) \
     X(WATER_DP_FAULT,        PROP_BITMAP, DP_TELEMETRY, 0x3f) \
     X(WATER_DP_TODAY_INTAKE, PROP_VALUE,  DP_TELEMETRY, 1000000) \
     X(WATER_DP_USE_TIME,     PROP_VALUE,  DP_TELEMETRY, 360) \
@@ -39,7 +30,8 @@ typedef struct {
     X(WATER_DP_UV_INTERVAL,  PROP_ENUM,   DP_SETTING,   4) \
     X(WATER_DP_DND_START,    PROP_VALUE,  DP_SETTING,   1440) \
     X(WATER_DP_DND_END,      PROP_VALUE,  DP_SETTING,   1439) \
-    X(WATER_DP_FILTER_AGE,   PROP_VALUE,  DP_TELEMETRY, 366)
+    X(WATER_DP_FILTER_AGE,   PROP_VALUE,  DP_TELEMETRY, 366) \
+    X(WATER_DP_FILTER_REPLACE, PROP_BOOL, DP_ACTION,   1)
 
 /* 同一张定义表生成数组索引和规格表，确保二者顺序一致。 */
 #define DP_INDEX(id, type, role, max) IDX_##id,
@@ -56,9 +48,6 @@ STATIC CONST DP_SPEC_T sg_specs[DP_COUNT] = { DP_SPECS(DP_SPEC) };
 STATIC INT_T sg_values[DP_COUNT];
 STATIC BOOL_T sg_valid[DP_COUNT];
 STATIC MUTEX_HANDLE sg_lock;
-
-/* 保存动作 DP 的轮询基准；不会把周期上报当作动作命令。 */
-STATIC INT_T sg_action_value;
 
 typedef enum { DP_TX_NORMAL, DP_TX_FORCE, DP_TX_QUERY } DP_TX_MODE_E;
 
@@ -199,7 +188,7 @@ VOID_T dp_obj_process(CONST TY_OBJ_DP_S *dps, UINT_T count)
     BOOL_T applied[DP_COUNT] = {0};
     TY_OBJ_DP_S reply[DP_COUNT];
     UINT_T i, reply_count = 0;
-    BOOL_T reset_clean = FALSE;
+    BOOL_T report_filter_status = FALSE;
 
     if (dps == NULL || count == 0) {
         return;
@@ -218,22 +207,19 @@ VOID_T dp_obj_process(CONST TY_OBJ_DP_S *dps, UINT_T count)
             TAL_PR_WARN("rejected water DP: %u, type: %u", (UINT_T)dps[i].dpid, (UINT_T)dps[i].type);
             continue;
         }
-        if (idx == IDX_WATER_DP_PUMP_RESET) {
-            sg_action_value = value;
+        if (idx == IDX_WATER_DP_FILTER_REPLACE) {
+            /* DP110 是瞬时触发按钮，true 请求重报滤芯状态，按钮回报 false。 */
+            report_filter_status |= value != 0;
             sg_values[idx] = FALSE;
-            reset_clean = value != 0;
         } else {
             sg_values[idx] = value;
         }
         applied[idx] = TRUE;
     }
-    /* 同一批先处理设置再执行清洗重置，避免 DP6 先于 DP8 导致使用旧值。
-     * DP6 下发后回报 false，仅 true 命令重置 DP4。
-     */
-    if (reset_clean) {
-        sg_values[IDX_WATER_DP_PUMP_TIME] = sg_values[IDX_WATER_DP_TIME_CLEAN];
-        sg_valid[IDX_WATER_DP_PUMP_TIME] = TRUE;
-        applied[IDX_WATER_DP_PUMP_TIME] = TRUE;
+    if (report_filter_status) {
+        /* 重报当前 DP3/DP109，不改写两个计数；DP110 排在同一批回报的末尾。 */
+        applied[IDX_WATER_DP_FILTER_DAYS] = TRUE;
+        applied[IDX_WATER_DP_FILTER_AGE] = TRUE;
     }
     for (i = 0; i < DP_COUNT; ++i) {
         if (applied[i]) {
@@ -246,44 +232,10 @@ VOID_T dp_obj_process(CONST TY_OBJ_DP_S *dps, UINT_T count)
     }
 }
 
-typedef struct {
-    UINT_T len;
-    UINT8_T data[];
-} DP_RAW_ECHO_T;
-
-STATIC VOID_T report_raw_echo(VOID_T *arg)
-{
-    DP_RAW_ECHO_T *echo = arg;
-    /* 在工作队列中执行阻塞上报，不占用 SDK 下发回调。 */
-    OPERATE_RET rt = dev_report_dp_raw_sync_extend(NULL, WATER_DP_FILTER_REPLACE,
-                                                  echo->data, echo->len, 5, FALSE);
-    trace_raw("TX", "echo", WATER_DP_FILTER_REPLACE, echo->data, echo->len, rt);
-    log_report_error(rt);
-    tal_free(echo);
-}
-
 VOID_T dp_raw_process(UINT8_T dpid, CONST UINT8_T *data, UINT_T len)
 {
-    DP_RAW_ECHO_T *echo;
-    OPERATE_RET rt;
     dp_debug_rx_raw(dpid, data, len);
-    if (dpid != WATER_DP_FILTER_REPLACE || data == NULL || len == 0 || len > FILTER_REPLACE_RAW_MAX) {
-        TAL_PR_WARN("invalid raw DP: %u, len: %u", (UINT_T)dpid, len);
-        return;
-    }
-    /* SDK 回调结束后原缓冲区可能失效；复制全部字节和长度，不解析或修改数据。 */
-    echo = tal_malloc(sizeof(*echo) + len);
-    if (echo == NULL) {
-        TAL_PR_ERR("DP108 raw echo allocation failed");
-        return;
-    }
-    echo->len = len;
-    memcpy(echo->data, data, len);
-    rt = tal_workq_schedule(WORKQ_SYSTEM, report_raw_echo, echo);
-    if (rt != OPRT_OK) {
-        TAL_PR_ERR("DP108 raw echo schedule failed: %d", rt);
-        tal_free(echo);
-    }
+    TAL_PR_WARN("unsupported raw DP: %u, len: %u", (UINT_T)dpid, len);
 }
 
 STATIC BOOL_T dp_requested(WATER_DP_ID_E dpid, CONST UINT8_T *ids, UINT_T count)
@@ -348,58 +300,38 @@ OPERATE_RET dp_get_setting(WATER_DP_ID_E dpid, INT_T *value)
     return OPRT_OK;
 }
 
-OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value)
+/* 设置和遥测共用范围校验及缓存更新；瞬时动作仅由下发处理。 */
+STATIC OPERATE_RET report_state_value(WATER_DP_ID_E dpid, INT_T value, BOOL_T telemetry_only)
 {
     INT_T i = find_dp(dpid);
     TY_OBJ_DP_S dp;
     OPERATE_RET rt;
-    if (i < 0 || (sg_specs[i].role != DP_TELEMETRY && sg_specs[i].role != DP_EVENT) ||
+    if (i < 0 || sg_specs[i].role == DP_ACTION ||
+        (telemetry_only && sg_specs[i].role != DP_TELEMETRY) ||
         value < 0 || value > sg_specs[i].max) {
         return OPRT_INVALID_PARM;
     }
     dp = make_dp(i, value);
-    /* DP22 是单次饮水事件，强制提交相同数值，不写入状态快照。 */
-    if (sg_specs[i].role == DP_EVENT) {
-        return dp_debug_report_obj("event", DP_TX_FORCE, &dp, 1);
-    }
     rt = tal_mutex_lock(sg_lock);
     if (rt != OPRT_OK) {
         return rt;
     }
     sg_values[i] = value;
-    sg_valid[i] = TRUE;
-    tal_mutex_unlock(sg_lock);
-    return dp_debug_report_obj("telemetry", DP_TX_NORMAL, &dp, 1);
-}
-
-OPERATE_RET dp_advance_and_report(WATER_DP_ID_E dpid, DP_NEXT_VALUE_CB next_value)
-{
-    INT_T i = find_dp(dpid);
-    INT_T current, next;
-    TY_OBJ_DP_S dp;
-    OPERATE_RET rt;
-    if (i < 0 || next_value == NULL) {
-        return OPRT_INVALID_PARM;
-    }
-    rt = tal_mutex_lock(sg_lock);
-    if (rt != OPRT_OK) {
-        return rt;
-    }
-    /* 只推进指定 DP，以最近已处理的有效下发值为起点。 */
-    current = sg_specs[i].role == DP_ACTION ? sg_action_value : sg_values[i];
-    next = next_value(sg_specs[i].type, current, sg_specs[i].max);
-    if (next < 0 || next > sg_specs[i].max) {
-        tal_mutex_unlock(sg_lock);
-        return OPRT_INVALID_PARM;
-    }
-    sg_values[i] = next;
-    if (sg_specs[i].role == DP_ACTION) {
-        /* 更新动作上报值，但不执行清洗重置。 */
-        sg_action_value = next;
-    } else if (sg_specs[i].role == DP_TELEMETRY) {
+    if (sg_specs[i].role == DP_TELEMETRY) {
         sg_valid[i] = TRUE;
     }
-    dp = make_dp(i, next);
     tal_mutex_unlock(sg_lock);
-    return dp_debug_report_obj("test-tick", DP_TX_FORCE, &dp, 1);
+    /* 手动设置时强制提交，方便重复验证同一个值。 */
+    return dp_debug_report_obj(telemetry_only ? "telemetry" : "set",
+                               telemetry_only ? DP_TX_NORMAL : DP_TX_FORCE, &dp, 1);
+}
+
+OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value)
+{
+    return report_state_value(dpid, value, TRUE);
+}
+
+OPERATE_RET dp_set_and_report(WATER_DP_ID_E dpid, INT_T value)
+{
+    return report_state_value(dpid, value, FALSE);
 }
