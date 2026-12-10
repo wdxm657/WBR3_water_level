@@ -5,11 +5,12 @@
 
 /* MQTT 就绪后可直接调用；每次只上报传入的值，没有定时器。
  * 越界值返回 OPRT_INVALID_PARM；枚举参数是产品 JSON 中的下标。
- * DP110 由 App 下发 true 触发，重报 DP3、DP109 并回报 false。
+ * DP22 使用普通 dp_set_and_report；DP110 由 App 下发 true 触发，重报 DP3、DP109 并回报 false。
  */
 OPERATE_RET set_power_value(INT_T value); /* DP1：总开关，0 关 / 1 开。 */
 OPERATE_RET set_work_mode(INT_T value); /* DP2：出水模式，0 持续 / 1 感应。 */
 OPERATE_RET set_remain_days(INT_T value); /* DP3：滤芯剩余天数，0～90。 */
+OPERATE_RET set_water_intake(INT_T value); /* DP22：单次饮水量事件，0～2000 mL。 */
 OPERATE_RET set_dnd_mode(INT_T value); /* DP5：勿扰开关，0 关 / 1 开。 */
 OPERATE_RET set_water_left(INT_T value); /* DP10：剩余水量百分比，0～100。 */
 OPERATE_RET set_fault_bitmap(INT_T value); /* DP23：故障位图，0～0x3F。 */

@@ -24,6 +24,12 @@ OPERATE_RET set_remain_days(INT_T value)
     return dp_set_and_report(WATER_DP_FILTER_DAYS, value);
 }
 
+/* DP22：每次饮水量，0～2000 mL，按普通数值 DP 上报。 */
+OPERATE_RET set_water_intake(INT_T value)
+{
+    return dp_set_and_report(WATER_DP_WATER_INTAKE, value);
+}
+
 /* DP5：勿扰开关，0 关 / 1 开。 */
 OPERATE_RET set_dnd_mode(INT_T value)
 {
@@ -145,7 +151,7 @@ STATIC VOID_T handle_uart_command(CONST CHAR_T *line)
         uart_reply("ERR OFFLINE\r\n");
         return;
     }
-    /* 复用各 set_* 接口的校验与上报；未知 DP、DP110 及越界值均由该入口拒绝。 */
+    /* 所有可直接设值的 DP 统一走 dp_set_and_report；DP110 仍由 App 触发。 */
     rt = dp_set_and_report((WATER_DP_ID_E)id, value);
     if (rt == OPRT_OK) {
         snprintf(reply, sizeof(reply), "OK DP %d %d\r\n", id, value);

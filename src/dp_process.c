@@ -20,6 +20,7 @@ typedef struct {
     X(WATER_DP_SWITCH,       PROP_BOOL,   DP_SETTING,   1) \
     X(WATER_DP_WORK_MODE,    PROP_ENUM,   DP_SETTING,   1) \
     X(WATER_DP_FILTER_DAYS,  PROP_VALUE,  DP_TELEMETRY, 90) \
+    X(WATER_DP_WATER_INTAKE, PROP_VALUE, DP_TELEMETRY, 2000) \
     X(WATER_DP_DND,          PROP_BOOL,   DP_SETTING,   1) \
     X(WATER_DP_WATER_LEFT,   PROP_VALUE,  DP_TELEMETRY, 100) \
     X(WATER_DP_FAULT,        PROP_BITMAP, DP_TELEMETRY, 0x3f) \
@@ -328,6 +329,7 @@ STATIC OPERATE_RET report_state_value(WATER_DP_ID_E dpid, INT_T value, BOOL_T te
 
 OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value)
 {
+    /* DP22 与其他数值 DP 一样，统一走普通遥测上报。 */
     return report_state_value(dpid, value, TRUE);
 }
 
