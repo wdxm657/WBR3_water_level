@@ -38,6 +38,7 @@
 #include "dp_process.h"
 #include "app_key.h"
 #include "app_led.h"
+#include "mc1081.h"
 
 /***********************************************************
 ************************macro define************************
@@ -488,6 +489,11 @@ OPERATE_RET __soc_device_init(VOID_T)
     /* Network button, LED initialization */
     app_led_init(LED_PIN);
     app_key_init(KEY_PIN);
+
+#if WATER_MC1081_ENABLE
+    /* 电容读取独立运行，启动失败只记录日志。 */
+    TUYA_CALL_ERR_LOG(water_mc1081_start());
+#endif
 
     return 0;
 }
