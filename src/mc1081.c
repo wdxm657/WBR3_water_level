@@ -1,4 +1,7 @@
+#include <stdio.h>
+
 #include "mc1081.h"
+#include "mc1081_regs.h"
 #include "tal_log.h"
 #include "tal_system.h"
 #include "tal_thread.h"
@@ -14,33 +17,7 @@ extern void rtw_udelay_os(int us);
 #define MC1081_SCL_WAIT_STEPS 200u
 #define MC1081_CONVERSION_WAIT_MS 1000u
 
-/* 手册第 8 章：转换结果、状态、配置和器件识别寄存器。 */
-#define REG_T_MSB        0x00u
-#define REG_D0_MSB       0x02u
-#define REG_DREF_MSB     0x16u
-#define REG_OSC1_OF_MSB  0x18u
-#define REG_STATUS       0x1bu
-#define REG_T_CMD        0x1cu
-#define REG_C_CMD        0x1du
-#define REG_CNT_CFG      0x1eu
-#define REG_DIV_CFG      0x1fu
-#define REG_OSC1_CHS_MSB 0x20u
-#define REG_OSC1_CHS_LSB 0x21u
-#define REG_OSC1_CFG     0x23u
-#define REG_SHLD_CFG     0x26u
-#define REG_RESET        0x69u
-#define REG_CHIP_ID_MSB  0x7eu
-#define MC1081_CHIP_ID   0x1081u
-#define MC1081_RESET_CMD 0x7au
-#define REF_CHANNEL_BIT  (1u << 10)
-#define STATUS_OF_CLEAR  (1u << 4)
-#define STATUS_CCVT      (1u << 0)
-#define STATUS_TCVT      (1u << 1)
-/* TCV=0、STC=1：高分辨率单次温度转换，典型耗时 3 ms。 */
-#define CMD_TEMP_ONESHOT 0x01u
 #define MC1081_TEMP_WAIT_MS 100u
-/* C_CMD：单端、测量后睡眠、32 次平均、单次转换。 */
-#define CMD_OSC1_ONESHOT 0x73u
 
 #if WATER_MC1081_ADDR < 0x70 || WATER_MC1081_ADDR > 0x73
 #error "WATER_MC1081_ADDR must be 0x70..0x73"
@@ -48,7 +25,7 @@ extern void rtw_udelay_os(int us);
 
 /* 连续三个电极通道和内部参比一起启动测量。 */
 #define ELECTRODE_MASK (((1u << WATER_MC1081_CHANNEL_COUNT) - 1u) << WATER_MC1081_FIRST_CHANNEL)
-#define CHANNEL_MASK (REF_CHANNEL_BIT | ELECTRODE_MASK)
+#define CHANNEL_MASK (OSC1_Ref_Channel | ELECTRODE_MASK)
 
 /* 驱动内部逐层传递错误，由事务层和采样任务集中打印。 */
 #define MC1081_TRY(expr) do {                  \
@@ -191,28 +168,53 @@ static OPERATE_RET reg_read_u16(UINT8_T reg, UINT16_T *value)
     return OPRT_OK;
 }
 
+/* 对应官方 Registers_Init() 的单端分支：先组装位域，再按顺序写入。 */
+static OPERATE_RET mc1081_registers_init(const MCP1081_InitStructure *cfg)
+{
+    /* 结构体保留双端字段供对照，本驱动的采样只支持 OSC1。 */
+    if (cfg->MCP1081_OSC_MODE != OSC1) return OPRT_INVALID_PARM;
+
+    UINT8_T div_value = (cfg->MCP1081_FINDIV << 4) | cfg->MCP1081_FREFDIV;
+    UINT8_T cfg_value = (cfg->MCP1081_OSC1_AMPLITUDE << 4) | cfg->MCP1081_DRIVEI | OSC1_LDO_H;
+    UINT16_T ch_sel = cfg->MCP1081_OSC1_CHANNEL;
+
+    MC1081_TRY(reg_write(MCP1081_RESET, Reset_cmd));
+    tal_system_sleep(10); /* 复位后留出稳定时间。 */
+    MC1081_TRY(reg_write(DIV_CFG, div_value));
+    MC1081_TRY(reg_write(CNT_CFG, cfg->MCP1081_CNT_CFG));
+    MC1081_TRY(reg_write(SHLD_CFG, CS_GND | SHLD_DIS));
+    MC1081_TRY(reg_write(OSC1_CHS_MSB, ch_sel >> 8));
+    MC1081_TRY(reg_write(OSC1_CHS_LSB, ch_sel & 0xffu));
+    MC1081_TRY(reg_write(OSC1_CFG, cfg_value));
+#ifdef EN_SHLD
+    /* 与官方示例一致，完成通道和振荡参数配置后再开启有源屏蔽。 */
+    MC1081_TRY(reg_write(SHLD_CFG, CS_GND | SHLD_EN));
+#endif
+    return OPRT_OK;
+}
+
 OPERATE_RET water_mc1081_init(VOID_T)
 {
+    /* 对应官方 Cap_Afe_Init()：电极通道与采样逻辑共用定义。 */
+    const MCP1081_InitStructure cfg = {
+        .MCP1081_CNT_CFG = 0xffu,
+        .MCP1081_FINDIV = FIN_DIV_8,
+        .MCP1081_FREFDIV = FREF_DIV_1,
+        .MCP1081_OSC_MODE = OSC1,
+        .MCP1081_OSC1_AMPLITUDE = OSC1_AMPLITUDE_1p2V,
+        .MCP1081_DRIVEI = DRIVE_I_250UA,
+        .MCP1081_OSC1_CHANNEL = CHANNEL_MASK, /* C2、C3、C4 和内部参比。 */
+    };
     UINT16_T chip_id;
     sg_ready = FALSE;
     MC1081_TRY(line_set(MC1081_SCL, TRUE));
     MC1081_TRY(line_set(MC1081_SDA, TRUE));
-    MC1081_TRY(reg_read_u16(REG_CHIP_ID_MSB, &chip_id));
+    MC1081_TRY(reg_read_u16(CHIP_ID_MSB, &chip_id));
     if (chip_id != MC1081_CHIP_ID) {
         TAL_PR_ERR("MC1081 unexpected chip id=0x%04X", (unsigned)chip_id);
         return OPRT_COM_ERROR;
     }
-    MC1081_TRY(reg_write(REG_RESET, MC1081_RESET_CMD));
-    tal_system_sleep(10); /* 复位后留出稳定时间。 */
-    /* 沿用官方单端示例：FIN /8，FREF /1，FIN 计数 255。 */
-    MC1081_TRY(reg_write(REG_DIV_CFG, 0x30u));
-    MC1081_TRY(reg_write(REG_CNT_CFG, 0xffu));
-    /* 不开有源屏蔽，未选通道接地；同时选择电极通道和内部参比。 */
-    MC1081_TRY(reg_write(REG_SHLD_CFG, 0x40u));
-    MC1081_TRY(reg_write(REG_OSC1_CHS_MSB, CHANNEL_MASK >> 8));
-    MC1081_TRY(reg_write(REG_OSC1_CHS_LSB, CHANNEL_MASK & 0xffu));
-    /* 高功率 LDO，振荡幅度 1.2 V，驱动电流 250 uA。 */
-    MC1081_TRY(reg_write(REG_OSC1_CFG, 0xb5u));
+    MC1081_TRY(mc1081_registers_init(&cfg));
     sg_ready = TRUE;
     return OPRT_OK;
 }
@@ -224,7 +226,7 @@ static OPERATE_RET wait_conversion(UINT8_T busy_mask, UINT_T timeout_ms)
     for (;;) {
         UINT8_T status;
         tal_system_sleep(5);
-        MC1081_TRY(register_transfer(REG_STATUS, 0, &status, 1));
+        MC1081_TRY(register_transfer(STATUS, 0, &status, 1));
         if ((status & busy_mask) == 0) return OPRT_OK;
         if (tal_system_get_millisecond() - started >= timeout_ms) {
             TAL_PR_ERR("MC1081 conversion timeout mask=0x%02X status=0x%02X",
@@ -240,9 +242,9 @@ OPERATE_RET water_mc1081_read_temperature(INT32_T *temperature_mc, INT16_T *raw)
     if (temperature_mc == NULL || raw == NULL) return OPRT_INVALID_PARM;
     if (!sg_ready) return OPRT_RESOURCE_NOT_READY;
 
-    MC1081_TRY(reg_write(REG_T_CMD, CMD_TEMP_ONESHOT));
+    MC1081_TRY(reg_write(T_CMD, TCV_3MS | STC));
     MC1081_TRY(wait_conversion(STATUS_TCVT, MC1081_TEMP_WAIT_MS));
-    MC1081_TRY(reg_read_u16(REG_T_MSB, &data));
+    MC1081_TRY(reg_read_u16(T_MSB, &data));
 
     /* 先解码 16 位二补码，再按手册 T = raw / 255 + 28.7 °C 换算。 */
     INT32_T signed_data = (data & 0x8000u) ? (INT32_T)data - 65536 : (INT32_T)data;
@@ -260,21 +262,21 @@ OPERATE_RET water_mc1081_read(WATER_MC1081_SAMPLE_T *sample)
     if (sample == NULL) return OPRT_INVALID_PARM;
     if (!sg_ready) return OPRT_RESOURCE_NOT_READY;
 
-    MC1081_TRY(reg_write(REG_STATUS, STATUS_OF_CLEAR));
-    MC1081_TRY(reg_write(REG_C_CMD, CMD_OSC1_ONESHOT));
+    MC1081_TRY(reg_write(STATUS, OF_CLEAR));
+    MC1081_TRY(reg_write(C_CMD, OSC1_EN | SLEEP_EN | CAVG_32 | OS_SD_ONE));
     MC1081_TRY(wait_conversion(STATUS_CCVT, MC1081_CONVERSION_WAIT_MS));
-    MC1081_TRY(reg_read_u16(REG_OSC1_OF_MSB, &overflow));
-    if ((overflow & REF_CHANNEL_BIT) != 0) {
+    MC1081_TRY(reg_read_u16(OSC1_OF_MSB, &overflow));
+    if ((overflow & OSC1_Ref_Channel) != 0) {
         TAL_PR_ERR("MC1081 reference overflow flags=0x%04X", (unsigned)overflow);
         return OPRT_COM_ERROR;
     }
-    MC1081_TRY(reg_read_u16(REG_DREF_MSB, &measured.raw_reference));
+    MC1081_TRY(reg_read_u16(DREF_MSB, &measured.raw_reference));
     if (measured.raw_reference == 0) {
         TAL_PR_ERR("MC1081 invalid reference count=0");
         return OPRT_COM_ERROR;
     }
     /* 转换完成后连续读取 C2～C4 的六字节结果。 */
-    MC1081_TRY(register_transfer(REG_D0_MSB + 2u * WATER_MC1081_FIRST_CHANNEL,
+    MC1081_TRY(register_transfer(D0_MSB + 2u * WATER_MC1081_FIRST_CHANNEL,
                                  0, data, sizeof(data)));
     for (UINT_T i = 0; i < WATER_MC1081_CHANNEL_COUNT; ++i) {
         WATER_MC1081_CHANNEL_SAMPLE_T *ch = &measured.channel[i];
@@ -308,39 +310,39 @@ static VOID_T mc1081_task(VOID_T *arg)
                           (unsigned)WATER_MC1081_ADDR, (unsigned)WATER_MC1081_FIRST_CHANNEL,
                           (unsigned)(WATER_MC1081_FIRST_CHANNEL + WATER_MC1081_CHANNEL_COUNT - 1u));
         }
-        /* 与官方示例一样，本轮先测芯片温度，再测 C2～C4。 */
+        /* 同一轮先读芯片温度，再读 C2～C4，最后合成一条日志。 */
         INT16_T temperature_raw;
         INT32_T temperature_mc;
+        WATER_MC1081_SAMPLE_T sample;
+        char temp_text[32];
+        char cap_text[WATER_MC1081_CHANNEL_COUNT][32];
         OPERATE_RET temp_rt = water_mc1081_read_temperature(&temperature_mc, &temperature_raw);
+        OPERATE_RET rt = water_mc1081_read(&sample);
+
         if (temp_rt == OPRT_OK) {
             unsigned magnitude = (unsigned)(temperature_mc < 0 ? -temperature_mc : temperature_mc);
-            TAL_PR_DEBUG("MC1081 temperature raw=%d value=%s%u.%03u C",
-                         (int)temperature_raw, temperature_mc < 0 ? "-" : "",
-                         magnitude / 1000u, magnitude % 1000u);
+            snprintf(temp_text, sizeof(temp_text), "%s%u.%03u C(raw=%d)",
+                     temperature_mc < 0 ? "-" : "", magnitude / 1000u,
+                     magnitude % 1000u, (int)temperature_raw);
         } else {
-            TAL_PR_ERR("MC1081 temperature read failed rt=%d", temp_rt);
+            snprintf(temp_text, sizeof(temp_text), "ERR(%d)", temp_rt);
         }
-
-        WATER_MC1081_SAMPLE_T sample;
-        OPERATE_RET rt = water_mc1081_read(&sample);
-        if (rt == OPRT_OK) {
-            /* 某一路异常时仍打印其他通道的有效电容。 */
-            for (UINT_T i = 0; i < WATER_MC1081_CHANNEL_COUNT; ++i) {
-                const WATER_MC1081_CHANNEL_SAMPLE_T *ch = &sample.channel[i];
-                unsigned number = WATER_MC1081_FIRST_CHANNEL + i;
-                if (!ch->valid) {
-                    TAL_PR_ERR("MC1081 C%u raw=%u ref=%u invalid (overflow or zero)",
-                               number, (unsigned)ch->raw, (unsigned)sample.raw_reference);
-                    continue;
-                }
-                TAL_PR_DEBUG("MC1081 C%u raw=%u ref=%u capacitance=%u.%03u pF",
-                             number, (unsigned)ch->raw, (unsigned)sample.raw_reference,
-                             (unsigned)(ch->capacitance_ff / 1000u),
-                             (unsigned)(ch->capacitance_ff % 1000u));
+        for (UINT_T i = 0; i < WATER_MC1081_CHANNEL_COUNT; ++i) {
+            const WATER_MC1081_CHANNEL_SAMPLE_T *ch = &sample.channel[i];
+            if (rt != OPRT_OK) {
+                snprintf(cap_text[i], sizeof(cap_text[i]), "ERR(%d)", rt);
+            } else if (!ch->valid) {
+                snprintf(cap_text[i], sizeof(cap_text[i]), "invalid(raw=%u)", (unsigned)ch->raw);
+            } else {
+                snprintf(cap_text[i], sizeof(cap_text[i]), "%u.%03u pF(raw=%u)",
+                         (unsigned)(ch->capacitance_ff / 1000u),
+                         (unsigned)(ch->capacitance_ff % 1000u), (unsigned)ch->raw);
             }
-        } else {
-            TAL_PR_ERR("MC1081 read failed rt=%d", rt);
         }
+        /* 单路无效也保留其他读数；读取失败时不使用未更新的数据。 */
+        TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u",
+                     cap_text[0], cap_text[1], cap_text[2], temp_text,
+                     rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u);
         /* 温度或电容通信失败、转换卡住时，下轮重新配置；计数异常不重置。 */
         if (temp_rt != OPRT_OK || (rt != OPRT_OK && rt != OPRT_COM_ERROR)) {
             sg_ready = FALSE;

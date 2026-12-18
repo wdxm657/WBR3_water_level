@@ -36,8 +36,8 @@
 
 #include "tal_uart.h"
 #include "dp_process.h"
-#include "app_key.h"
-#include "app_led.h"
+#include "board_io.h"
+#include "led_74hc595.h"
 #include "mc1081.h"
 
 /***********************************************************
@@ -55,8 +55,6 @@
 // #define AUTHKEY  "WEHAxxxxxxxxxxxxxxxxxxxxxxxxVVkf"
 
 /* network button, LED pin */
-#define KEY_PIN 18
-#define LED_PIN 19
 
 /* 1：独占 UART0 做连续接收测试，跳过 MF；0：恢复原有 MF 初始化流程。 */
 #ifndef APP_UART0_TEST_ENABLE
@@ -486,10 +484,6 @@ OPERATE_RET __soc_device_init(VOID_T)
     tuya_ble_enable_debug(false);
 #endif
 
-    /* Network button, LED initialization */
-    app_led_init(LED_PIN);
-    app_key_init(KEY_PIN);
-
 #if WATER_MC1081_ENABLE
     /* 电容读取独立运行，启动失败只记录日志。 */
     TUYA_CALL_ERR_LOG(water_mc1081_start());
@@ -553,6 +547,9 @@ STATIC VOID_T user_main(VOID_T)
 
     /* Initialization device */
     TAL_PR_DEBUG("device_init in");
+    /* 优先初始化板载开关和检测 IO；闪灯测试独立于联网及 DP。 */
+    TUYA_CALL_ERR_LOG(water_board_io_init());
+    TUYA_CALL_ERR_LOG(water_led_595_start());
     /* 先初始化 DP 状态锁，再注册可能收到下发的 SDK 回调。 */
     rt = dp_process_init();
     if (rt != OPRT_OK) {

@@ -18,7 +18,7 @@
 #define WATER_MC1081_CHANNEL_COUNT 3u
 
 #ifndef WATER_MC1081_PERIOD_MS
-#define WATER_MC1081_PERIOD_MS 1000u
+#define WATER_MC1081_PERIOD_MS 1u
 #endif
 
 typedef struct {
