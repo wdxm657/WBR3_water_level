@@ -2,6 +2,8 @@
 
 #include "mc1081.h"
 #include "mc1081_regs.h"
+#include "water_level_algorithm.h"
+#include "water_level_calibration.h"
 #include "tal_log.h"
 #include "tal_system.h"
 #include "tal_thread.h"
@@ -295,6 +297,7 @@ OPERATE_RET water_mc1081_read(WATER_MC1081_SAMPLE_T *sample)
 
 static VOID_T mc1081_task(VOID_T *arg)
 {
+    UINT32_T level_sequence = 0;
     (void)arg;
     for (;;) {
         /* 正常启动只配置一次；初始化失败或通信/超时异常才重试。 */
@@ -339,10 +342,24 @@ static VOID_T mc1081_task(VOID_T *arg)
                          (unsigned)(ch->capacitance_ff % 1000u), (unsigned)ch->raw);
             }
         }
-        /* 单路无效也保留其他读数；读取失败时不使用未更新的数据。 */
-        TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u",
+        /* 水位滤波只接收有效的三通道帧；温度失败不影响电容计算。 */
+        BOOL_T level_valid = (rt == OPRT_OK);
+        UINT32_T caps_ff[WATER_LEVEL_CHANNEL_COUNT];
+        for (UINT_T i = 0; level_valid && i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
+            level_valid = sample.channel[i].valid;
+            caps_ff[i] = sample.channel[i].capacitance_ff;
+        }
+        char level_text[8] = "--";
+        if (level_valid) {
+            unsigned level = water_level_update(caps_ff);
+            ++level_sequence;
+            snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
+        }
+        /* 同一条串口日志携带读数、固件水位、有效帧序号和标定标识。 */
+        TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u | Level=%s | Seq=%u | Cal=%s",
                      cap_text[0], cap_text[1], cap_text[2], temp_text,
-                     rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u);
+                     rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u,
+                     level_text, (unsigned)level_sequence, WATER_LEVEL_CAL_ID);
         /* 温度或电容通信失败、转换卡住时，下轮重新配置；计数异常不重置。 */
         if (temp_rt != OPRT_OK || (rt != OPRT_OK && rt != OPRT_COM_ERROR)) {
             sg_ready = FALSE;

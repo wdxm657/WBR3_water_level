@@ -1,0 +1,23 @@
+{
+  "format": "mcp1081-water-level-calibration",
+  "version": 4,
+  "channels": [
+    2,
+    3,
+    4
+  ],
+  "empty_pf": [
+    16.244266666666665,
+    18.313266666666667,
+    18.002599999999997
+  ],
+  "full_pf": [
+    17.9893,
+    20.277966666666668,
+    18.9269
+  ],
+  "median_window": 5,
+  "average_window": 10,
+  "calibration_frames": 30,
+  "saved_at": "2026-12-18T15:34:55"
+}
