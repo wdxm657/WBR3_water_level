@@ -10,9 +10,9 @@ OPERATE_RET water_board_io_init(VOID_T)
         TUYA_GPIO_BASE_CFG_T config;
     } pins[] = {
         {WATER_MOTOR_CON_PIN, "Motor_CON", { .mode = TUYA_GPIO_PUSH_PULL,
-            .direct = TUYA_GPIO_OUTPUT, .level = WATER_MOTOR_OFF_LEVEL }},
+            .direct = TUYA_GPIO_OUTPUT, .level = !WATER_MOTOR_OFF_LEVEL }},
         {WATER_UV_CON_PIN, "UV_CON", { .mode = TUYA_GPIO_PUSH_PULL,
-            .direct = TUYA_GPIO_OUTPUT, .level = WATER_UV_OFF_LEVEL }},
+            .direct = TUYA_GPIO_OUTPUT, .level = !WATER_UV_OFF_LEVEL }},
         /* HALL 与雷达 O 先按外部电路驱动的输入配置，不加内部上下拉。 */
         {WATER_HALL_PIN, "HALL", { .mode = TUYA_GPIO_HIGH_IMPEDANCE, .direct = TUYA_GPIO_INPUT }},
         {WATER_RADAR_O_PIN, "O", { .mode = TUYA_GPIO_HIGH_IMPEDANCE, .direct = TUYA_GPIO_INPUT }},
