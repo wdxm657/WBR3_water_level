@@ -39,25 +39,25 @@ enum {
 
 /* 注册 SDK 回调前调用一次，初始化状态互斥锁。 */
 OPERATE_RET dp_process_init(VOID_T);
-/* 处理对象 DP 下发并回报通过校验的值。 */
+/* 对象 DP 下发复制后排入 DP 工作队列；回调不直接执行 SDK 上报。 */
 VOID_T dp_obj_process(CONST TY_OBJ_DP_S *dps, UINT_T count);
-/* 当前产品没有 Raw DP；记录并拒绝 Raw 下发。 */
+/* 当前产品没有 Raw DP；复制有限预览后交由 DP 工作线程记录并拒绝。 */
 VOID_T dp_raw_process(UINT8_T dpid, CONST UINT8_T *data, UINT_T len);
-/* 按指定 ID 回复当前状态；count 为 0 时查询全部已知对象状态。 */
+/* 查询请求复制后排队；count 为 0 时查询全部已知对象状态。 */
 VOID_T dp_query_process(CONST UINT8_T *dpids, UINT_T count);
-/* MQTT 上线或重连时同步已知对象状态。 */
+/* MQTT 上线或重连时将状态同步请求排入 DP 工作队列。 */
 OPERATE_RET dp_sync_state(VOID_T);
 
 /* 读取缓存中的可写设置；枚举返回的是 JSON 下标。 */
 OPERATE_RET dp_get_setting(WATER_DP_ID_E dpid, INT_T *value);
 
-/* 上报本地采集的只读数值或位图；即使上报失败也更新缓存。 */
+/* 排队上报本地采集的只读数值或位图；返回值表示入队结果。 */
 OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value);
 
-/* 设置指定对象 DP 的缓存值并立即上报；不接受 DP110 等瞬时动作。 */
+/* 排队设置并上报对象 DP；返回值表示入队结果，不接受 DP110 等瞬时动作。 */
 OPERATE_RET dp_set_and_report(WATER_DP_ID_E dpid, INT_T value);
 
-/* 具名接口复用上面的校验、缓存和上报。DP10 走普通遥测上报。 */
+/* 具名业务接口统一复用 DP 工作队列。 */
 OPERATE_RET set_power_value(INT_T value); /* DP1：总开关，0 关 / 1 开。 */
 OPERATE_RET set_work_mode(INT_T value); /* DP2：出水模式，0 持续 / 1 感应。 */
 OPERATE_RET set_remain_days(INT_T value); /* DP3：滤芯剩余天数，0～90。 */

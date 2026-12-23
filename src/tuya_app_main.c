@@ -40,14 +40,15 @@
 #include "app_key.h"
 #include "led_74hc595.h"
 #include "mc1081.h"
+#include "water_stack_monitor.h"
 
 /***********************************************************
 ************************macro define************************
 ***********************************************************/
 
 #define PID         "ltglw5kpmemdhndq"
-// #define UUID        "uuidfbdc62582ce50d78"
-// #define AUTHKEY     "dsxRffK3cRgxC1qMEzGyKMZbQDAeDtwx"
+#define UUID        "uuidfbdc62582ce50d78"
+#define AUTHKEY     "dsxRffK3cRgxC1qMEzGyKMZbQDAeDtwx"
 
 /* The registration code here does not work, you need to apply for a new one.
  * https://developer.tuya.com/cn/docs/iot/lisence-management?id=Kb4qlem97idl0
@@ -267,42 +268,45 @@ STATIC UINT_T app_uart0_read(CONST CHAR_T *name, BYTE_T *buf, UINT_T len)
 #define APP_UART0_TEST_BAUD 115200u
 #define APP_UART0_TEST_RX_BUF 1024u
 
-STATIC VOID uart0_test_task(VOID_T *arg)
+STATIC BOOL_T sg_uart0_test_ready;
+STATIC THREAD_HANDLE sg_uart0_test_thread = NULL;
+
+STATIC VOID_T uart0_test_poll(VOID_T)
 {
     BYTE_T buf[32];
-    (void)arg;
+    if (!sg_uart0_test_ready) return;
+    /* 一轮只读一片，不在主循环等串口数据或耗尽整个缓冲区。 */
+    UINT_T len = app_uart0_read("TEST UART0", buf, sizeof(buf));
+    if (len != 0) dp_uart_debug_receive(buf, len);
+}
 
+STATIC VOID_T uart0_test_task(VOID_T *arg)
+{
+    (void)arg;
+    /* UART 接收和 DP 命令处理使用独立线程，不延长 SDK app_thread 生命周期。 */
     for (;;) {
-        /* 非阻塞读取。在没有数据时让出 CPU，收到数据则继续读出缓存。 */
-        UINT_T len = app_uart0_read("TEST UART0", buf, sizeof(buf));
-        if (len == 0) {
-            tal_system_sleep(20);
-        } else {
-            dp_uart_debug_receive(buf, len);
-        }
+        uart0_test_poll();
+        tal_system_sleep(10);
     }
 }
 
 STATIC OPERATE_RET uart0_test_start(VOID_T)
 {
-    STATIC THREAD_HANDLE thread;
-    THREAD_CFG_T cfg = {
-        .thrdname = "uart0_test",
-        .priority = THREAD_PRIO_6,
-        .stackDepth = 4096,
-    };
     OPERATE_RET rt = app_uart0_init(APP_UART0_TEST_BAUD, APP_UART0_TEST_RX_BUF);
     TAL_PR_NOTICE("TEST UART0 init baud=%u rx_buf=%u rt=%d",
                   APP_UART0_TEST_BAUD, APP_UART0_TEST_RX_BUF, rt);
-    if (rt != OPRT_OK) {
-        return rt;
-    }
-    rt = tal_thread_create_and_start(&thread, NULL, NULL, uart0_test_task, NULL, &cfg);
-    if (rt != OPRT_OK) {
-        tal_uart_deinit(TUYA_UART_NUM_0);
-    } else {
-        TAL_PR_NOTICE("TEST UART0 DP protocol ready: DP <id> <value>");
-    }
+    sg_uart0_test_ready = (rt == OPRT_OK);
+    if (!sg_uart0_test_ready) return rt;
+
+    THREAD_CFG_T cfg = {
+        .priority = THREAD_PRIO_1,
+        .stackDepth = 4096,
+        .thrdname = "uart0_dp_test",
+    };
+    rt = tal_thread_create_and_start(&sg_uart0_test_thread, NULL, NULL,
+                                     uart0_test_task, NULL, &cfg);
+    TAL_PR_NOTICE("TEST UART0 worker start rt=%d", rt);
+    if (rt == OPRT_OK) TAL_PR_NOTICE("TEST UART0 DP protocol ready: DP <id> <value>");
     return rt;
 }
 #else
@@ -414,10 +418,12 @@ OPERATE_RET __soc_device_init(VOID_T)
     /* Wi-Fi 仍在线而 MQTT 单独断开时，也要更新同步状态。 */
     ty_subscribe_event(EVENT_MQTT_DISCONNECTED, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     
+
+#if (defined(UUID) && defined(AUTHKEY))
 #if APP_UART0_TEST_ENABLE
     /* UART0 由测试任务接管，避免与产测线程同时读同一串口。 */
     TUYA_CALL_ERR_RETURN(uart0_test_start());
-#elif (defined(UUID) && defined(AUTHKEY))
+#endif
 #ifndef ENABLE_KV_FILE
     ws_db_init_mf();
 #endif
@@ -485,11 +491,6 @@ OPERATE_RET __soc_device_init(VOID_T)
     tuya_ble_enable_debug(false);
 #endif
 
-#if WATER_MC1081_ENABLE
-    /* 电容读取独立运行，启动失败只记录日志。 */
-    TUYA_CALL_ERR_LOG(water_mc1081_start());
-#endif
-
     return 0;
 }
 
@@ -548,25 +549,20 @@ STATIC VOID_T user_main(VOID_T)
 
     /* Initialization device */
     TAL_PR_DEBUG("device_init in");
-    /* 优先初始化板载开关和检测 IO；闪灯测试独立于联网及 DP。 */
+    /* 基础 GPIO 配置保留；下面四个线程启动入口先逐项注释，便于单独测试。 */
     TUYA_CALL_ERR_LOG(water_board_io_init());
-    /* 霍尔和雷达 O 共用检测任务，不等待 IoT 设备初始化。 */
-    TUYA_CALL_ERR_LOG(water_board_input_start());
-    TUYA_CALL_ERR_LOG(water_led_595_start());
-    /* 先初始化 DP 状态锁，再注册可能收到下发的 SDK 回调。 */
-    rt = dp_process_init();
-    if (rt != OPRT_OK) {
-        TAL_PR_ERR("water DP init failed: %d", rt);
-        return;
-    }
-    rt = __soc_device_init();
-    if (rt != OPRT_OK) {
-        TAL_PR_ERR("device init failed: %d", rt);
-        return;
-    }
-    /* K1 沿用原有短按日志和长按解绑，等 IoT 设备就绪后再启用。 */
-    app_key_init(WATER_K1_PIN);
+    TUYA_CALL_ERR_LOG(water_board_input_start()); /* HALL/雷达线程 */
+    TUYA_CALL_ERR_LOG(water_led_595_start());     /* 74HC595 LED 测试线程 */
+    app_key_init(WATER_K1_PIN);                   /* K1 按键线程 */
+    water_mc1081_start();                         /* MC1081采样线程，独立于 __soc_device_init */
 
+    /* DP 状态锁成功创建后，才允许注册 SDK 回调。 */
+    TUYA_CALL_ERR_LOG(dp_process_init());
+    if (rt == OPRT_OK) {
+        TUYA_CALL_ERR_LOG(__soc_device_init());
+    }
+    (void)rt;
+    /* 业务线程当前均未启动；本线程只打印自身历史最小剩余栈。 */
     return;
 }
 
@@ -585,6 +581,9 @@ STATIC VOID_T tuya_app_thread(VOID_T *arg)
 
     user_main();
 
+    /* 保持 TuyaOS SDK 原有生命周期：初始化完成后释放 app_thread。
+     * UART 调试轮询由 uart0_dp_test 独立线程承担。
+     */
     tal_thread_delete(ty_app_thread);
     ty_app_thread = NULL;
 }

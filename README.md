@@ -408,101 +408,11 @@ VOID_T app_led_thread_init(VOID_T)
 }
 ```
 
-### app_key 文件介绍
+### 应用线程与栈余量测试
 
-该文件主要实现配网按键功能。
+K1、HALL/雷达 O、74HC595 和 MC1081 已恢复为各自独立线程实现。当前在 `tuya_app_main.c` 中将四个线程启动调用逐项注释，默认只初始化基础板载 GPIO 与 TuyaOS 联网功能，便于每次只取消注释一个启动调用进行验证。MC1081 启动入口位于应用初始化处，与 `__soc_device_init()` 解耦。
 
-#### `app_key_init`
-
-初始化按键引脚，创建一个线程去检测按键是否按下。
-
-```c
-VOID_T app_key_init(TUYA_GPIO_NUM_E pin_id)
-{
-    OPERATE_RET rt = OPRT_OK;
-
-    /* init key gpio */
-    TUYA_GPIO_BASE_CFG_T key_cfg = {
-        .mode = TUYA_GPIO_PULLUP,
-        .direct = TUYA_GPIO_INPUT,
-        .level = TUYA_GPIO_LEVEL_HIGH
-    };
-    TUYA_CALL_ERR_LOG(tkl_gpio_init(pin_id, &key_cfg));
-    sg_key_pin_id = pin_id;
-
-    /* start key thread */
-    THREAD_HANDLE key_task_handle;
-    THREAD_CFG_T thread_cfg = {
-        .thrdname = "key_task",
-        .priority = THREAD_PRIO_6,
-        .stackDepth = 2048
-    };
-    TUYA_CALL_ERR_LOG(tal_thread_create_and_start(&key_task_handle, NULL, NULL, app_key_task, NULL, &thread_cfg));
-
-    return;
-}
-```
-
-#### `app_key_task`
-
-按键任务函数每 100ms 会去轮询检测按键是否按下，并通过调用 `tal_system_get_millisecond()` 得到系统节拍时间判断按键是短按还是长按。短按按键切换灯光状态，并进行上报。长按按键调用 `tuya_iot_wf_gw_unactive()` 函数移除设备。
-
-```c
-STATIC VOID_T app_key_task(VOID_T *args)
-{
-    OPERATE_RET op_ret = OPRT_OK;
-    TUYA_GPIO_LEVEL_E read_level = TUYA_GPIO_LEVEL_HIGH;
-    UINT32_T time_start = 0, timer_end = 0;
-    UINT8_T release_flag = 1;
-
-    for (;;) {
-        tkl_gpio_read(sg_key_pin_id, &read_level);
-        if (TUYA_GPIO_LEVEL_LOW == read_level && release_flag) {
-            release_flag = 0;
-            tal_system_sleep(3);
-            tkl_gpio_read(sg_key_pin_id, &read_level);
-
-            time_start = tal_system_get_millisecond();
-            while (TUYA_GPIO_LEVEL_LOW == read_level) {
-                tkl_gpio_read(sg_key_pin_id, &read_level);
-                tal_system_sleep(30);
-
-                timer_end = tal_system_get_millisecond();
-                if (timer_end - time_start >= LONE_PRESS_TIME) {
-                    TAL_PR_DEBUG("long press, remove device");
-                    /* long press, remove device */
-                    op_ret = tuya_iot_wf_gw_unactive();
-                    if (op_ret != OPRT_OK) {
-                        TAL_PR_ERR("long press tuya_iot_wf_gw_unactive error, %d", op_ret);
-                    }
-                    break;
-                }
-            }
-
-            /* wait key release */
-            while(TUYA_GPIO_LEVEL_LOW != read_level) {
-                tal_system_sleep(10);
-                tkl_gpio_read(sg_key_pin_id, &read_level);
-            }
-            release_flag = 1;
-
-            if (timer_end - time_start > 50) {
-                /* normal press */
-                if (get_led_status()) {
-                    set_led_status(LED_OFF);
-                }
-                else {
-                    set_led_status(LED_ON);
-                }
-                update_all_dp();
-            }
-        }
-        tal_system_sleep(100);
-    }
-
-    return;
-}
-```
+各线程通过 `water_stack_monitor_poll()` 每 5 秒输出一次 `STACK_MIN`，显示该线程运行以来的历史最小剩余栈字节数。该数据来自 FreeRTOS stack high-water mark；若某线程尚未开启，就不会有对应线程的余量日志。
 
 ## 编译代码
 

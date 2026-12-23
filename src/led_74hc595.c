@@ -3,6 +3,7 @@
 #include "tal_system.h"
 #include "tal_thread.h"
 #include "tkl_gpio.h"
+#include "water_stack_monitor.h"
 
 #define LED_595_SER TUYA_GPIO_NUM_17 /* 串行数据。 */
 #define LED_595_RCK TUYA_GPIO_NUM_18 /* 输出锁存时钟。 */
@@ -52,7 +53,7 @@ static VOID_T led_595_test_one(UINT8_T mask, const CHAR_T *name)
 {
     OPERATE_RET rt = led_595_write(mask);
     if (rt == OPRT_OK) {
-        TAL_PR_DEBUG("74HC595 test: %s", name);
+        // TAL_PR_DEBUG("74HC595 test: %s", name);
         tal_system_sleep(LED_595_TEST_ON_MS);
     } else {
         TAL_PR_ERR("74HC595 test failed: %s rt=%d", name, rt);
@@ -91,6 +92,7 @@ static VOID_T led_595_blink_task(VOID_T *arg)
 {
     (void)arg;
     for (;;) {
+        water_stack_monitor_poll("led595");
         /* 单测某一路时，在这里保留对应的函数调用即可。 */
         led_595_test_alarm_r();
         led_595_test_alarm_g();

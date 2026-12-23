@@ -3,6 +3,7 @@
 #include "tal_system.h"
 #include "tal_thread.h"
 #include "tkl_gpio.h"
+#include "water_stack_monitor.h"
 
 #define WATER_INPUT_POLL_MS 50
 
@@ -105,6 +106,7 @@ static VOID_T board_input_task(VOID_T *arg)
     (void)arg;
 
     for (;;) {
+        water_stack_monitor_poll("input_task");
         /* 共用轮询周期；某一路初始化失败时仍检测另一路。 */
         if (sg_hall_ready) board_input_poll(WATER_HALL_PIN, "HALL", &hall);
         if (sg_radar_ready) board_input_poll(WATER_RADAR_O_PIN, "Radar O", &radar);

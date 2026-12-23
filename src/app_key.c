@@ -19,6 +19,7 @@
 #include "tuya_iot_base_api.h"
 #endif
 #include "app_key.h"
+#include "water_stack_monitor.h"
 
 /***********************************************************
 ************************macro define************************
@@ -58,6 +59,7 @@ STATIC VOID_T app_key_task(VOID_T *args)
     UINT32_T time_start = 0, timer_end = 0;
 
     for (;;) {
+        water_stack_monitor_poll("key_task");
         tkl_gpio_read(sg_key_pin_id, &read_level);
         if (TUYA_GPIO_LEVEL_LOW == read_level) {
             tal_system_sleep(3);
@@ -69,6 +71,7 @@ STATIC VOID_T app_key_task(VOID_T *args)
             time_start = tal_system_get_millisecond();
             while (TUYA_GPIO_LEVEL_LOW == read_level) {
                 tal_system_sleep(30);
+                water_stack_monitor_poll("key_task");
                 tkl_gpio_read(sg_key_pin_id, &read_level);
                 timer_end = tal_system_get_millisecond();
 

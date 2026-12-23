@@ -10,6 +10,7 @@
 #include "tal_system.h"
 #include "tal_thread.h"
 #include "tkl_gpio.h"
+#include "water_stack_monitor.h"
 #include "tuya_error_code.h"
 
 /* RTL8720CF SDK 的微秒忙等接口，供 I²C 位时序使用。 */
@@ -24,6 +25,7 @@ extern void rtw_udelay_os(int us);
 #define MC1081_TEMP_WAIT_MS 100u
 /* 传感器连续采样，DP10 提交频率独立限制为最多每秒一次。 */
 #define WATER_LEVEL_DP_REPORT_MS 1000u
+#define WATER_LEVEL_DP_READY_DELAY_MS 2000u
 
 #if WATER_MC1081_ADDR < 0x70 || WATER_MC1081_ADDR > 0x73
 #error "WATER_MC1081_ADDR must be 0x70..0x73"
@@ -303,9 +305,12 @@ static VOID_T mc1081_task(VOID_T *arg)
 {
     UINT32_T level_sequence = 0;
     UINT32_T last_report_ms = 0;
+    UINT32_T mqtt_ready_since_ms = 0;
     BOOL_T report_attempted = FALSE;
+    BOOL_T mqtt_ready_timing = FALSE;
     (void)arg;
     for (;;) {
+        water_stack_monitor_poll("mc1081");
         /* 正常启动只配置一次；初始化失败或通信/超时异常才重试。 */
         if (!sg_ready) {
             OPERATE_RET rt = water_mc1081_init();
@@ -350,33 +355,42 @@ static VOID_T mc1081_task(VOID_T *arg)
         }
         /* 水位滤波只接收有效的三通道帧；温度失败不影响电容计算。 */
         BOOL_T level_valid = (rt == OPRT_OK);
-        UINT32_T caps_ff[WATER_LEVEL_CHANNEL_COUNT];
+        uint32_t caps_ff[WATER_LEVEL_CHANNEL_COUNT];
         for (UINT_T i = 0; level_valid && i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
             level_valid = sample.channel[i].valid;
             caps_ff[i] = sample.channel[i].capacitance_ff;
         }
         char level_text[8] = "--";
         BOOL_T mqtt_ready = get_mqc_conn_stat();
-        if (!mqtt_ready) report_attempted = FALSE;
+        UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
+        if (!mqtt_ready) {
+            /* MQTT 掉线后清除连续在线计时；重连后重新等待完整 10 秒。 */
+            report_attempted = FALSE;
+            mqtt_ready_timing = FALSE;
+        } else if (!mqtt_ready_timing) {
+            mqtt_ready_since_ms = now_ms;
+            mqtt_ready_timing = TRUE;
+            TAL_PR_NOTICE("MC1081 MQTT ready; defer DP10 report for %u ms",
+                          (unsigned)WATER_LEVEL_DP_READY_DELAY_MS);
+        }
         if (level_valid) {
             unsigned level = water_level_update(caps_ff);
             ++level_sequence;
             snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
-            if (mqtt_ready) {
-                UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
-                if (!report_attempted || now_ms - last_report_ms >= WATER_LEVEL_DP_REPORT_MS) {
-                    /* 不补报离线历史帧；联网后用最新窗口，失败也按原间隔重试。 */
-                    report_attempted = TRUE;
-                    last_report_ms = now_ms;
-                    (void)set_water_left(water_level_report_percent());
-                }
+            if (mqtt_ready && mqtt_ready_timing &&
+                now_ms - mqtt_ready_since_ms >= WATER_LEVEL_DP_READY_DELAY_MS &&
+                (!report_attempted || now_ms - last_report_ms >= WATER_LEVEL_DP_REPORT_MS)) {
+                /* MQTT 连续在线满 WATER_LEVEL_DP_READY_DELAY_MS 后才开始提交；此后最多每秒上报一次。 */
+                report_attempted = TRUE;
+                last_report_ms = now_ms;
+                (void)set_water_left(water_level_report_percent());
             }
         }
         /* 同一条串口日志携带读数、固件水位、有效帧序号和标定标识。 */
-        TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u | Level=%s | Seq=%u | Cal=%s",
-                     cap_text[0], cap_text[1], cap_text[2], temp_text,
-                     rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u,
-                     level_text, (unsigned)level_sequence, WATER_LEVEL_CAL_ID);
+        // TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u | Level=%s | Seq=%u | Cal=%s",
+        //              cap_text[0], cap_text[1], cap_text[2], temp_text,
+        //              rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u,
+        //              level_text, (unsigned)level_sequence, WATER_LEVEL_CAL_ID);
         /* 温度或电容通信失败、转换卡住时，下轮重新配置；计数异常不重置。 */
         if (temp_rt != OPRT_OK || (rt != OPRT_OK && rt != OPRT_COM_ERROR)) {
             sg_ready = FALSE;
@@ -389,7 +403,7 @@ OPERATE_RET water_mc1081_start(VOID_T)
 {
     THREAD_CFG_T cfg = {
         .priority = THREAD_PRIO_1,
-        .stackDepth = 2048,
+        .stackDepth = 4096,
         .thrdname = "mc1081",
     };
     if (sg_mc1081_thread != NULL) return OPRT_OK;
