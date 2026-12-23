@@ -21,5 +21,8 @@ int water_level_take_calibration_request(void);
 bool water_level_apply_calibration(const uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT], WATER_LEVEL_CAL_POINT_E point);
 /* 读取当前空杯/满杯标定值，单位为 fF；用于调试日志和上位机显示。 */
 void water_level_get_calibration(WATER_LEVEL_CAL_POINT_E point, uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT]);
+/* 原子替换空杯/满杯两组基准；只接受合理且总跨度为正的数据。 */
+bool water_level_set_calibration(const uint32_t empty_ff[WATER_LEVEL_CHANNEL_COUNT],
+                                 const uint32_t full_ff[WATER_LEVEL_CHANNEL_COUNT]);
 
 #endif

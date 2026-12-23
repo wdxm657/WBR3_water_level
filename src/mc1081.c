@@ -6,6 +6,7 @@
 #include "mqc_app.h"
 #include "water_level_algorithm.h"
 #include "water_level_calibration.h"
+#include "water_level_calibration_store.h"
 #include "tal_log.h"
 #include "tal_system.h"
 #include "tal_thread.h"
@@ -306,11 +307,17 @@ static VOID_T mc1081_task(VOID_T *arg)
     UINT32_T level_sequence = 0;
     UINT32_T last_log_ms = 0;
     BOOL_T runtime_calibrated = FALSE;
+    const char *calibration_source = WATER_LEVEL_CAL_ID;
     UINT32_T last_report_ms = 0;
     UINT32_T mqtt_ready_since_ms = 0;
     BOOL_T report_attempted = FALSE;
     BOOL_T mqtt_ready_timing = FALSE;
     (void)arg;
+    /* TuyaOS DB 已在 app 主流程中初始化；先恢复 KV，再开始计算/打印水位。 */
+    if (water_level_calibration_store_load()) {
+        runtime_calibrated = TRUE;
+        calibration_source = "kv";
+    }
     for (;;) {
         water_stack_monitor_poll("mc1081");
         /* 正常启动只配置一次；初始化失败或通信/超时异常才重试。 */
@@ -383,7 +390,10 @@ static VOID_T mc1081_task(VOID_T *arg)
                 const char *name = point == WATER_LEVEL_CAL_EMPTY ? "EMPTY" : "FULL";
                 if (water_level_apply_calibration(caps_ff, point)) {
                     runtime_calibrated = TRUE;
-                    TAL_PR_NOTICE("MC1081 calibration captured point=%s C2=%u.%03u C3=%u.%03u C4=%u.%03u pF", name,
+                    BOOL_T saved = water_level_calibration_store_save();
+                    calibration_source = saved ? "kv" : "runtime";
+                    TAL_PR_NOTICE("MC1081 calibration captured point=%s persist=%s C2=%u.%03u C3=%u.%03u C4=%u.%03u pF",
+                              name, saved ? "kv" : "failed",
                               (unsigned)(caps_ff[0] / 1000u), (unsigned)(caps_ff[0] % 1000u),
                               (unsigned)(caps_ff[1] / 1000u), (unsigned)(caps_ff[1] % 1000u),
                               (unsigned)(caps_ff[2] / 1000u), (unsigned)(caps_ff[2] % 1000u));
@@ -427,7 +437,7 @@ static VOID_T mc1081_task(VOID_T *arg)
                           cap_text[0], cap_text[1], cap_text[2], temp_text,
                           rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u,
                           level_text, dp_text, (unsigned)level_sequence,
-                          runtime_calibrated ? "runtime" : WATER_LEVEL_CAL_ID, empty_text, full_text);
+                          runtime_calibrated ? calibration_source : WATER_LEVEL_CAL_ID, empty_text, full_text);
         }
         /* 温度或电容通信失败、转换卡住时，下轮重新配置；计数异常不重置。 */
         if (temp_rt != OPRT_OK || (rt != OPRT_OK && rt != OPRT_COM_ERROR)) {

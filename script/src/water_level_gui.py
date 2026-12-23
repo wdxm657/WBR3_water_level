@@ -29,7 +29,8 @@ class SampleChart(QWidget):
         self.setMinimumHeight(220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.samples = []
-        self.max_samples = 180
+        # 固件当前约每 200 ms 输出一帧，默认 1200 帧可保留约 4 分钟趋势。
+        self.max_samples = 1200
         # False 显示原始电容；True 显示以 C4 底部为基准的偏移图。
         self.aligned = False
         self.colors = {
@@ -45,6 +46,13 @@ class SampleChart(QWidget):
     def set_aligned(self, aligned):
         """切换原始电容图和 C4 底部基准偏移图。"""
         self.aligned = bool(aligned)
+        self.update()
+
+    def set_history_limit(self, limit):
+        """更新图表保留帧数，并立即丢弃超出窗口的最旧数据。"""
+        self.max_samples = max(100, int(limit))
+        if len(self.samples) > self.max_samples:
+            del self.samples[:len(self.samples) - self.max_samples]
         self.update()
 
     def append(self, values):
@@ -108,6 +116,18 @@ class SampleChart(QWidget):
             painter.setPen(QColor("#9ca3af"))
             painter.drawText(rect.left() + 2, int(y) - 2,
                              f"{low + fraction * (high - low):.1f}")
+        # 横轴显式标出当前窗口内的帧数，便于判断趋势覆盖范围。
+        painter.setPen(QColor("#9ca3af"))
+        count = len(self.samples)
+        for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
+            x = rect.left() + fraction * rect.width()
+            painter.setPen(QPen(QColor("#2b3440"), 1, Qt.PenStyle.DotLine))
+            painter.drawLine(int(x), rect.top(), int(x), rect.bottom())
+            painter.setPen(QColor("#9ca3af"))
+            painter.drawText(int(x) - 18, rect.bottom() + 15,
+                             str(round((count - 1) * fraction)))
+        painter.setPen(QColor("#9ca3af"))
+        painter.drawText(rect.center().x() - 18, rect.bottom() + 29, "帧")
         if len(self.samples) < 2 or high <= low:
             painter.restore()
             return
@@ -184,8 +204,17 @@ class WaterLevelWindow(QWidget):
         self.raw_limit.setValue(1000)
         self.raw_limit.setSuffix(" 行")
         self.raw_limit.valueChanged.connect(self.raw_log.setMaximumBlockCount)
+        self.chart_limit = QSpinBox()
+        self.chart_limit.setRange(100, 10000)
+        self.chart_limit.setValue(1200)
+        self.chart_limit.setSingleStep(200)
+        self.chart_limit.setSuffix(" 帧")
+        self.chart_limit.setToolTip("两个图表保留的最近采样帧数；默认 1200 帧，约 4 分钟")
+        self.chart_limit.valueChanged.connect(self.set_chart_history_limit)
         row.addWidget(QLabel("日志上限"))
         row.addWidget(self.raw_limit)
+        row.addWidget(QLabel("图表帧数"))
+        row.addWidget(self.chart_limit)
         clear.clicked.connect(self.clear_display)
 
         self.cap_chart = SampleChart("cap")
@@ -283,6 +312,11 @@ class WaterLevelWindow(QWidget):
         self.port.setEnabled(False)
         self.baud.setEnabled(False)
         self.connect_button.setText("关闭日志串口")
+
+    def set_chart_history_limit(self, limit):
+        """同时调整电容和水位图的历史窗口。"""
+        self.cap_chart.set_history_limit(limit)
+        self.level_chart.set_history_limit(limit)
 
     def toggle_cap_view(self, aligned):
         """切换电容图显示方式，算法和固件数据本身不受影响。"""

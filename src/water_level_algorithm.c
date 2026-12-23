@@ -40,6 +40,30 @@ void water_level_get_calibration(WATER_LEVEL_CAL_POINT_E point, uint32_t cap_ff[
     }
 }
 
+bool water_level_set_calibration(const uint32_t empty_ff[WATER_LEVEL_CHANNEL_COUNT],
+                                 const uint32_t full_ff[WATER_LEVEL_CHANNEL_COUNT])
+{
+    double span = 0.0;
+    if (!empty_ff || !full_ff) return false;
+    for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
+        /* 1～100 pF 为 MC1081 电极的宽松合理范围，拒绝损坏/错格式 KV。 */
+        if (empty_ff[i] < 1000u || empty_ff[i] > 100000u ||
+            full_ff[i] < 1000u || full_ff[i] > 100000u) return false;
+        span += (double)full_ff[i] - (double)empty_ff[i];
+    }
+    if (span < 1.0) return false;
+    for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
+        sg_empty[i] = (double)empty_ff[i] / 1000.0;
+        sg_full[i] = (double)full_ff[i] / 1000.0;
+    }
+    sg_median_count = 0;
+    sg_average_count = 0;
+    sg_report_count = 0;
+    sg_report_sum = 0;
+    sg_report_next = 0;
+    return true;
+}
+
 bool water_level_apply_calibration(const uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT], WATER_LEVEL_CAL_POINT_E point)
 {
     double candidate[WATER_LEVEL_CHANNEL_COUNT];
