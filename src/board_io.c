@@ -1,6 +1,17 @@
 #include "board_io.h"
 #include "tal_log.h"
+#include "tal_system.h"
+#include "tal_thread.h"
 #include "tkl_gpio.h"
+
+#define WATER_INPUT_POLL_MS 50
+
+/* 分别记录初始化结果，某个 IO 失败不影响其他 IO 的使用。 */
+static BOOL_T sg_motor_ready;
+static BOOL_T sg_uv_ready;
+static BOOL_T sg_hall_ready;
+static BOOL_T sg_radar_ready;
+static THREAD_HANDLE sg_input_thread;
 
 OPERATE_RET water_board_io_init(VOID_T)
 {
@@ -10,23 +21,105 @@ OPERATE_RET water_board_io_init(VOID_T)
         TUYA_GPIO_BASE_CFG_T config;
     } pins[] = {
         {WATER_MOTOR_CON_PIN, "Motor_CON", { .mode = TUYA_GPIO_PUSH_PULL,
-            .direct = TUYA_GPIO_OUTPUT, .level = !WATER_MOTOR_OFF_LEVEL }},
+            .direct = TUYA_GPIO_OUTPUT, .level = WATER_MOTOR_OFF_LEVEL }},
         {WATER_UV_CON_PIN, "UV_CON", { .mode = TUYA_GPIO_PUSH_PULL,
-            .direct = TUYA_GPIO_OUTPUT, .level = !WATER_UV_OFF_LEVEL }},
+            .direct = TUYA_GPIO_OUTPUT, .level = WATER_UV_OFF_LEVEL }},
         /* HALL 与雷达 O 先按外部电路驱动的输入配置，不加内部上下拉。 */
         {WATER_HALL_PIN, "HALL", { .mode = TUYA_GPIO_HIGH_IMPEDANCE, .direct = TUYA_GPIO_INPUT }},
         {WATER_RADAR_O_PIN, "O", { .mode = TUYA_GPIO_HIGH_IMPEDANCE, .direct = TUYA_GPIO_INPUT }},
-        /* K1 按按下接地的方式配置，空闲由内部上拉保持高电平。 */
-        {WATER_K1_PIN, "K1", { .mode = TUYA_GPIO_PULLUP, .direct = TUYA_GPIO_INPUT }},
+        /* K1 由 app_key_init 配置，避免重复初始化。 */
     };
     OPERATE_RET result = OPRT_OK;
     /* 单个 IO 初始化失败时仍继续配置其他 IO，返回首个错误。 */
     for (UINT_T i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
         OPERATE_RET rt = tkl_gpio_init(pins[i].pin, &pins[i].config);
+        switch (pins[i].pin) {
+        case WATER_MOTOR_CON_PIN: sg_motor_ready = (rt == OPRT_OK); break;
+        case WATER_UV_CON_PIN:    sg_uv_ready = (rt == OPRT_OK); break;
+        case WATER_HALL_PIN:      sg_hall_ready = (rt == OPRT_OK); break;
+        case WATER_RADAR_O_PIN:   sg_radar_ready = (rt == OPRT_OK); break;
+        default: break;
+        }
         if (rt != OPRT_OK) {
             TAL_PR_ERR("board IO init failed: %s PA%u rt=%d", pins[i].name, (unsigned)pins[i].pin, rt);
             if (result == OPRT_OK) result = rt;
         }
     }
     return result;
+}
+
+/* 未初始化时不操作硬件；开启电平与各自的关闭电平相反。 */
+static OPERATE_RET board_output_set(TUYA_GPIO_NUM_E pin, BOOL_T ready, BOOL_T enable,
+                                    TUYA_GPIO_LEVEL_E off_level)
+{
+    TUYA_GPIO_LEVEL_E on_level = (off_level == TUYA_GPIO_LEVEL_LOW)
+                                 ? TUYA_GPIO_LEVEL_HIGH : TUYA_GPIO_LEVEL_LOW;
+    if (!ready) return OPRT_RESOURCE_NOT_READY;
+    return tkl_gpio_write(pin, enable ? on_level : off_level);
+}
+
+OPERATE_RET water_board_motor_set(BOOL_T enable)
+{
+    return board_output_set(WATER_MOTOR_CON_PIN, sg_motor_ready, enable, WATER_MOTOR_OFF_LEVEL);
+}
+
+OPERATE_RET water_board_uv_set(BOOL_T enable)
+{
+    return board_output_set(WATER_UV_CON_PIN, sg_uv_ready, enable, WATER_UV_OFF_LEVEL);
+}
+
+typedef struct {
+    BOOL_T have_level;
+    BOOL_T read_failed;
+    TUYA_GPIO_LEVEL_E last_level;
+} BOARD_INPUT_STATE_T;
+
+/* 各输入独立记录电平；连续读取失败只报一次，恢复后重新打印。 */
+static VOID_T board_input_poll(TUYA_GPIO_NUM_E pin, CONST CHAR_T *name,
+                               BOARD_INPUT_STATE_T *state)
+{
+    TUYA_GPIO_LEVEL_E level;
+    OPERATE_RET rt = tkl_gpio_read(pin, &level);
+    if (rt != OPRT_OK) {
+        if (!state->read_failed) {
+            TAL_PR_ERR("%s PA%u read failed: %d", name, (unsigned)pin, rt);
+        }
+        state->read_failed = TRUE;
+        state->have_level = FALSE;
+        return;
+    }
+
+    state->read_failed = FALSE;
+    if (!state->have_level || level != state->last_level) {
+        TAL_PR_NOTICE("%s PA%u level=%d", name, (unsigned)pin,
+                      level == TUYA_GPIO_LEVEL_HIGH ? 1 : 0);
+        state->last_level = level;
+        state->have_level = TRUE;
+    }
+}
+
+static VOID_T board_input_task(VOID_T *arg)
+{
+    BOARD_INPUT_STATE_T hall = {0};
+    BOARD_INPUT_STATE_T radar = {0};
+    (void)arg;
+
+    for (;;) {
+        /* 共用轮询周期；某一路初始化失败时仍检测另一路。 */
+        if (sg_hall_ready) board_input_poll(WATER_HALL_PIN, "HALL", &hall);
+        if (sg_radar_ready) board_input_poll(WATER_RADAR_O_PIN, "Radar O", &radar);
+        tal_system_sleep(WATER_INPUT_POLL_MS);
+    }
+}
+
+OPERATE_RET water_board_input_start(VOID_T)
+{
+    THREAD_CFG_T cfg = {
+        .thrdname = "input_task",
+        .priority = THREAD_PRIO_6,
+        .stackDepth = 2048,
+    };
+    if (!sg_hall_ready && !sg_radar_ready) return OPRT_RESOURCE_NOT_READY;
+    if (sg_input_thread != NULL) return OPRT_OK;
+    return tal_thread_create_and_start(&sg_input_thread, NULL, NULL, board_input_task, NULL, &cfg);
 }

@@ -2,6 +2,8 @@
 
 #include "mc1081.h"
 #include "mc1081_regs.h"
+#include "dp_process.h"
+#include "mqc_app.h"
 #include "water_level_algorithm.h"
 #include "water_level_calibration.h"
 #include "tal_log.h"
@@ -20,6 +22,8 @@ extern void rtw_udelay_os(int us);
 #define MC1081_CONVERSION_WAIT_MS 1000u
 
 #define MC1081_TEMP_WAIT_MS 100u
+/* 传感器连续采样，DP10 提交频率独立限制为最多每秒一次。 */
+#define WATER_LEVEL_DP_REPORT_MS 1000u
 
 #if WATER_MC1081_ADDR < 0x70 || WATER_MC1081_ADDR > 0x73
 #error "WATER_MC1081_ADDR must be 0x70..0x73"
@@ -298,6 +302,8 @@ OPERATE_RET water_mc1081_read(WATER_MC1081_SAMPLE_T *sample)
 static VOID_T mc1081_task(VOID_T *arg)
 {
     UINT32_T level_sequence = 0;
+    UINT32_T last_report_ms = 0;
+    BOOL_T report_attempted = FALSE;
     (void)arg;
     for (;;) {
         /* 正常启动只配置一次；初始化失败或通信/超时异常才重试。 */
@@ -350,10 +356,21 @@ static VOID_T mc1081_task(VOID_T *arg)
             caps_ff[i] = sample.channel[i].capacitance_ff;
         }
         char level_text[8] = "--";
+        BOOL_T mqtt_ready = get_mqc_conn_stat();
+        if (!mqtt_ready) report_attempted = FALSE;
         if (level_valid) {
             unsigned level = water_level_update(caps_ff);
             ++level_sequence;
             snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
+            if (mqtt_ready) {
+                UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
+                if (!report_attempted || now_ms - last_report_ms >= WATER_LEVEL_DP_REPORT_MS) {
+                    /* 不补报离线历史帧；联网后用最新窗口，失败也按原间隔重试。 */
+                    report_attempted = TRUE;
+                    last_report_ms = now_ms;
+                    (void)set_water_left(water_level_report_percent());
+                }
+            }
         }
         /* 同一条串口日志携带读数、固件水位、有效帧序号和标定标识。 */
         TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u | Level=%s | Seq=%u | Cal=%s",

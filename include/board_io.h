@@ -18,7 +18,14 @@
 #define WATER_UV_OFF_LEVEL TUYA_GPIO_LEVEL_LOW
 #endif
 
-/* 初始化开关输出和检测输入，不启动执行器或按键任务。 */
+/* 初始化板载 IO，电机和 UV 默认关闭；K1 由 app_key 模块配置。 */
 OPERATE_RET water_board_io_init(VOID_T);
+
+/* TRUE 开启、FALSE 关闭；返回 GPIO 写入结果。 */
+OPERATE_RET water_board_motor_set(BOOL_T enable);
+OPERATE_RET water_board_uv_set(BOOL_T enable);
+
+/* 共用任务每 50 ms 采样 HALL 和雷达 O，首次读取和电平变化时打印日志。 */
+OPERATE_RET water_board_input_start(VOID_T);
 
 #endif

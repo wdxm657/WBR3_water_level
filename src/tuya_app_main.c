@@ -37,6 +37,7 @@
 #include "tal_uart.h"
 #include "dp_process.h"
 #include "board_io.h"
+#include "app_key.h"
 #include "led_74hc595.h"
 #include "mc1081.h"
 
@@ -62,7 +63,7 @@
 #endif
 
 #if APP_UART0_TEST_ENABLE
-#include "dp_test.h"
+#include "dp_uart_debug.h"
 #endif
 
 /***********************************************************
@@ -277,7 +278,7 @@ STATIC VOID uart0_test_task(VOID_T *arg)
         if (len == 0) {
             tal_system_sleep(20);
         } else {
-            dp_test_uart_receive(buf, len);
+            dp_uart_debug_receive(buf, len);
         }
     }
 }
@@ -549,6 +550,8 @@ STATIC VOID_T user_main(VOID_T)
     TAL_PR_DEBUG("device_init in");
     /* 优先初始化板载开关和检测 IO；闪灯测试独立于联网及 DP。 */
     TUYA_CALL_ERR_LOG(water_board_io_init());
+    /* 霍尔和雷达 O 共用检测任务，不等待 IoT 设备初始化。 */
+    TUYA_CALL_ERR_LOG(water_board_input_start());
     TUYA_CALL_ERR_LOG(water_led_595_start());
     /* 先初始化 DP 状态锁，再注册可能收到下发的 SDK 回调。 */
     rt = dp_process_init();
@@ -556,7 +559,13 @@ STATIC VOID_T user_main(VOID_T)
         TAL_PR_ERR("water DP init failed: %d", rt);
         return;
     }
-    TUYA_CALL_ERR_LOG(__soc_device_init());
+    rt = __soc_device_init();
+    if (rt != OPRT_OK) {
+        TAL_PR_ERR("device init failed: %d", rt);
+        return;
+    }
+    /* K1 沿用原有短按日志和长按解绑，等 IoT 设备就绪后再启用。 */
+    app_key_init(WATER_K1_PIN);
 
     return;
 }
