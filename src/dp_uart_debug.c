@@ -1,8 +1,11 @@
 #include "dp_uart_debug.h"
 #include "dp_process.h"
 #include "mqc_app.h"
+#include "mc1081.h"
+#include "water_level_algorithm.h"
 #include "tal_uart.h"
 #include "tal_log.h"
+#include "board_io.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -47,13 +50,68 @@ STATIC BOOL_T parse_uart_number(CONST CHAR_T **cursor, INT_T *value)
 
 STATIC VOID_T handle_uart_command(CONST CHAR_T *line)
 {
-    CONST CHAR_T *arg = line + 3;
+    CONST CHAR_T *arg;
+    if (strcmp(line, "IO STATUS") == 0) {
+        BOOL_T hall, radar, motor, uv;
+        CHAR_T status_reply[80];
+        OPERATE_RET status_rt = water_board_io_get_status(&hall, &radar, &motor, &uv);
+        if (status_rt != OPRT_OK) {
+            snprintf(status_reply, sizeof(status_reply), "ERR IO STATUS %d\r\n", status_rt);
+        } else {
+            snprintf(status_reply, sizeof(status_reply),
+                     "OK IO STATUS HALL=%u RADAR=%u MOTOR=%u UV=%u\r\n",
+                     hall ? 1u : 0u, radar ? 1u : 0u, motor ? 1u : 0u, uv ? 1u : 0u);
+        }
+        uart_reply(status_reply);
+        return;
+    }
+    /* IO MOTOR/UV <0|1> 直接控制板级输出，不经过 MQTT/DP。 */
+    if (strncmp(line, "IO MOTOR ", 9) == 0 || strncmp(line, "IO UV ", 6) == 0) {
+        BOOL_T motor = strncmp(line, "IO MOTOR ", 9) == 0;
+        CONST CHAR_T *value_text = line + (motor ? 9 : 6);
+        OPERATE_RET io_rt;
+        CHAR_T io_reply[48];
+        if ((strcmp(value_text, "0") != 0) && (strcmp(value_text, "1") != 0)) {
+            uart_reply("ERR IO VALUE\r\n");
+            return;
+        }
+        BOOL_T enable = (*value_text == '1');
+        io_rt = motor ? water_board_motor_set(enable) : water_board_uv_set(enable);
+        if (io_rt == OPRT_OK) {
+            snprintf(io_reply, sizeof(io_reply), "OK IO %s %u\r\n",
+                     motor ? "MOTOR" : "UV", enable ? 1u : 0u);
+        } else {
+            snprintf(io_reply, sizeof(io_reply), "ERR IO %s %d\r\n",
+                     motor ? "MOTOR" : "UV", io_rt);
+        }
+        uart_reply(io_reply);
+        return;
+    }
+    /* 标定不依赖 MQTT，由 MC1081 采样任务执行。QUEUED 不代表标定成功。 */
+    BOOL_T empty = strcmp(line, "WATER_LEVEL_EMPTY_PF") == 0;
+    if (empty || strcmp(line, "WATER_LEVEL_FULL_PF") == 0) {
+#if WATER_MC1081_ENABLE
+        if (!water_level_request_calibration(empty ? WATER_LEVEL_CAL_EMPTY : WATER_LEVEL_CAL_FULL)) {
+            uart_reply("ERR CAL BUSY\r\n");
+        } else {
+            uart_reply(empty ? "OK WATER_LEVEL_EMPTY_PF QUEUED\r\n"
+                             : "OK WATER_LEVEL_FULL_PF QUEUED\r\n");
+        }
+#else
+        uart_reply("ERR CAL DISABLED\r\n");
+#endif
+        return;
+    }
+    if (strncmp(line, "DP ", 3) != 0) {
+        uart_reply("ERR FORMAT\r\n");
+        return;
+    }
+    arg = line + 3;
     INT_T id, value;
     CHAR_T reply[48];
     OPERATE_RET rt;
 
-    if (strncmp(line, "DP ", 3) != 0 ||
-        !parse_uart_number(&arg, &id) || id < 1 || id > 255 || *arg != ' ' ||
+    if (!parse_uart_number(&arg, &id) || id < 1 || id > 255 || *arg != ' ' ||
         !parse_uart_number(&arg, &value) || *arg != '\0') {
         uart_reply("ERR FORMAT\r\n");
         return;

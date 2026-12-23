@@ -6,12 +6,15 @@
 #include "water_stack_monitor.h"
 
 #define WATER_INPUT_POLL_MS 50
+#define WATER_INPUT_STATUS_LOG_MS 1000u
 
 /* 分别记录初始化结果，某个 IO 失败不影响其他 IO 的使用。 */
 static BOOL_T sg_motor_ready;
 static BOOL_T sg_uv_ready;
 static BOOL_T sg_hall_ready;
 static BOOL_T sg_radar_ready;
+static BOOL_T sg_motor_enabled;
+static BOOL_T sg_uv_enabled;
 static THREAD_HANDLE sg_input_thread;
 
 OPERATE_RET water_board_io_init(VOID_T)
@@ -61,18 +64,43 @@ static OPERATE_RET board_output_set(TUYA_GPIO_NUM_E pin, BOOL_T ready, BOOL_T en
 
 OPERATE_RET water_board_motor_set(BOOL_T enable)
 {
-    return board_output_set(WATER_MOTOR_CON_PIN, sg_motor_ready, enable, WATER_MOTOR_OFF_LEVEL);
+    OPERATE_RET rt = board_output_set(WATER_MOTOR_CON_PIN, sg_motor_ready, enable, WATER_MOTOR_OFF_LEVEL);
+    /* 输出状态同步打印，方便上位机直接显示水泵当前状态。 */
+    if (rt == OPRT_OK) sg_motor_enabled = enable;
+    TAL_PR_NOTICE("Motor_CON state=%u rt=%d", enable ? 1u : 0u, rt);
+    return rt;
 }
 
 OPERATE_RET water_board_uv_set(BOOL_T enable)
 {
-    return board_output_set(WATER_UV_CON_PIN, sg_uv_ready, enable, WATER_UV_OFF_LEVEL);
+    OPERATE_RET rt = board_output_set(WATER_UV_CON_PIN, sg_uv_ready, enable, WATER_UV_OFF_LEVEL);
+    /* 输出状态同步打印，方便上位机直接显示紫外灯当前状态。 */
+    if (rt == OPRT_OK) sg_uv_enabled = enable;
+    TAL_PR_NOTICE("UV_CON state=%u rt=%d", enable ? 1u : 0u, rt);
+    return rt;
+}
+
+OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor, BOOL_T *uv)
+{
+    TUYA_GPIO_LEVEL_E level;
+    if (!hall || !radar || !motor || !uv) return OPRT_INVALID_PARM;
+    if (!sg_hall_ready || !sg_radar_ready) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = tkl_gpio_read(WATER_HALL_PIN, &level);
+    if (rt != OPRT_OK) return rt;
+    *hall = (level == TUYA_GPIO_LEVEL_HIGH);
+    rt = tkl_gpio_read(WATER_RADAR_O_PIN, &level);
+    if (rt != OPRT_OK) return rt;
+    *radar = (level == TUYA_GPIO_LEVEL_HIGH);
+    *motor = sg_motor_enabled;
+    *uv = sg_uv_enabled;
+    return OPRT_OK;
 }
 
 typedef struct {
     BOOL_T have_level;
     BOOL_T read_failed;
     TUYA_GPIO_LEVEL_E last_level;
+    UINT32_T last_log_ms;
 } BOARD_INPUT_STATE_T;
 
 /* 各输入独立记录电平；连续读取失败只报一次，恢复后重新打印。 */
@@ -91,10 +119,14 @@ static VOID_T board_input_poll(TUYA_GPIO_NUM_E pin, CONST CHAR_T *name,
     }
 
     state->read_failed = FALSE;
-    if (!state->have_level || level != state->last_level) {
+    UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
+    if (!state->have_level || level != state->last_level ||
+        now_ms - state->last_log_ms >= WATER_INPUT_STATUS_LOG_MS) {
+        /* 首次、变化和每秒刷新一次，串口工具晚打开也能拿到当前 IO 值。 */
         TAL_PR_NOTICE("%s PA%u level=%d", name, (unsigned)pin,
                       level == TUYA_GPIO_LEVEL_HIGH ? 1 : 0);
         state->last_level = level;
+        state->last_log_ms = now_ms;
         state->have_level = TRUE;
     }
 }

@@ -53,7 +53,7 @@ static VOID_T led_595_test_one(UINT8_T mask, const CHAR_T *name)
 {
     OPERATE_RET rt = led_595_write(mask);
     if (rt == OPRT_OK) {
-        // TAL_PR_DEBUG("74HC595 test: %s", name);
+        TAL_PR_NOTICE("74HC595 test: %s", name);
         tal_system_sleep(LED_595_TEST_ON_MS);
     } else {
         TAL_PR_ERR("74HC595 test failed: %s rt=%d", name, rt);

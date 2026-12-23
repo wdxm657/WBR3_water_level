@@ -24,6 +24,8 @@ OPERATE_RET water_board_io_init(VOID_T);
 /* TRUE 开启、FALSE 关闭；返回 GPIO 写入结果。 */
 OPERATE_RET water_board_motor_set(BOOL_T enable);
 OPERATE_RET water_board_uv_set(BOOL_T enable);
+/* 读取当前 IO 状态；输入读取失败时返回对应错误。 */
+OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor, BOOL_T *uv);
 
 /* 共用任务每 50 ms 采样 HALL 和雷达 O，首次读取和电平变化时打印日志。 */
 OPERATE_RET water_board_input_start(VOID_T);

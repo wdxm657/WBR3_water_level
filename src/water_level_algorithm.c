@@ -6,6 +6,10 @@ static double sg_median[WATER_LEVEL_MEDIAN_WINDOW];
 static double sg_average[WATER_LEVEL_AVERAGE_WINDOW];
 static unsigned sg_median_count;
 static unsigned sg_average_count;
+static double sg_empty[WATER_LEVEL_CHANNEL_COUNT] = WATER_LEVEL_EMPTY_PF;
+static double sg_full[WATER_LEVEL_CHANNEL_COUNT] = WATER_LEVEL_FULL_PF;
+/* UART 与采样线程之间使用原子邮箱。 */
+static int sg_calibration_request = -1;
 
 /* DP 上报窗口独立于串口算法，缓存最近 30 个有效算法输出（单位 0.01%）。 */
 #define WATER_LEVEL_REPORT_WINDOW 30u
@@ -13,6 +17,49 @@ static uint16_t sg_report_levels[WATER_LEVEL_REPORT_WINDOW];
 static uint32_t sg_report_sum;
 static unsigned sg_report_count;
 static unsigned sg_report_next;
+
+bool water_level_request_calibration(WATER_LEVEL_CAL_POINT_E point)
+{
+    int idle = -1;
+    return __atomic_compare_exchange_n(&sg_calibration_request, &idle, (int)point,
+                                       false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+int water_level_take_calibration_request(void)
+{
+    return __atomic_exchange_n(&sg_calibration_request, -1, __ATOMIC_RELAXED);
+}
+
+void water_level_get_calibration(WATER_LEVEL_CAL_POINT_E point, uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT])
+{
+    if (!cap_ff) return;
+    const double *source = point == WATER_LEVEL_CAL_EMPTY ? sg_empty : sg_full;
+    for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
+        /* 标定数组以 pF 保存，调试输出和算法采样统一使用 fF 整数。 */
+        cap_ff[i] = (uint32_t)(source[i] * 1000.0 + 0.5);
+    }
+}
+
+bool water_level_apply_calibration(const uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT], WATER_LEVEL_CAL_POINT_E point)
+{
+    double candidate[WATER_LEVEL_CHANNEL_COUNT];
+    double span = 0.0;
+    for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
+        candidate[i] = (double)cap_ff[i] / 1000.0;
+        span += point == WATER_LEVEL_CAL_EMPTY ? sg_full[i] - candidate[i]
+                                               : candidate[i] - sg_empty[i];
+    }
+    /* 满杯三路电容总和必须高于空杯，且至少相差 1 fF，避免除零或倒置。 */
+    if (span < 0.000999999) return false;
+    double *target = point == WATER_LEVEL_CAL_EMPTY ? sg_empty : sg_full;
+    for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) target[i] = candidate[i];
+    sg_median_count = 0;
+    sg_average_count = 0;
+    sg_report_count = 0;
+    sg_report_sum = 0;
+    sg_report_next = 0;
+    return true;
+}
 
 static uint16_t push_report_level(uint16_t level)
 {
@@ -47,8 +94,8 @@ static void push(double *buffer, unsigned *count, unsigned capacity, double valu
 
 uint16_t water_level_update(const uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT])
 {
-    static const double empty[] = WATER_LEVEL_EMPTY_PF;
-    static const double full[] = WATER_LEVEL_FULL_PF;
+    const double *empty = sg_empty;
+    const double *full = sg_full;
     double delta = 0.0, span = 0.0;
     double sorted[WATER_LEVEL_MEDIAN_WINDOW];
     for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) {
@@ -74,7 +121,7 @@ uint16_t water_level_update(const uint32_t cap_ff[WATER_LEVEL_CHANNEL_COUNT])
     if (percent <= 0.0) return push_report_level(0);
     if (percent >= 100.0) return push_report_level(10000);
 
-    /* 与上位机 round(percent * 100) 同口径：恰好一半时取偶数。 */
+    /* 保持原有舍入规则：恰好一半时取偶数。 */
     double scaled = percent * 100.0;
     uint16_t rounded = (uint16_t)scaled;
     double fraction = scaled - rounded;

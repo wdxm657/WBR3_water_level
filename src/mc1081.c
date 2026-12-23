@@ -304,6 +304,8 @@ OPERATE_RET water_mc1081_read(WATER_MC1081_SAMPLE_T *sample)
 static VOID_T mc1081_task(VOID_T *arg)
 {
     UINT32_T level_sequence = 0;
+    UINT32_T last_log_ms = 0;
+    BOOL_T runtime_calibrated = FALSE;
     UINT32_T last_report_ms = 0;
     UINT32_T mqtt_ready_since_ms = 0;
     BOOL_T report_attempted = FALSE;
@@ -374,6 +376,21 @@ static VOID_T mc1081_task(VOID_T *arg)
                           (unsigned)WATER_LEVEL_DP_READY_DELAY_MS);
         }
         if (level_valid) {
+            /* UART 标定命令只投递请求；实际采样、更新基准均在本任务串行完成。 */
+            int calibration_request = water_level_take_calibration_request();
+            if (calibration_request == WATER_LEVEL_CAL_EMPTY || calibration_request == WATER_LEVEL_CAL_FULL) {
+                WATER_LEVEL_CAL_POINT_E point = (WATER_LEVEL_CAL_POINT_E)calibration_request;
+                const char *name = point == WATER_LEVEL_CAL_EMPTY ? "EMPTY" : "FULL";
+                if (water_level_apply_calibration(caps_ff, point)) {
+                    runtime_calibrated = TRUE;
+                    TAL_PR_NOTICE("MC1081 calibration captured point=%s C2=%u.%03u C3=%u.%03u C4=%u.%03u pF", name,
+                              (unsigned)(caps_ff[0] / 1000u), (unsigned)(caps_ff[0] % 1000u),
+                              (unsigned)(caps_ff[1] / 1000u), (unsigned)(caps_ff[1] % 1000u),
+                              (unsigned)(caps_ff[2] / 1000u), (unsigned)(caps_ff[2] % 1000u));
+                } else {
+                    TAL_PR_WARN("MC1081 calibration rejected point=%s: invalid span", name);
+                }
+            }
             unsigned level = water_level_update(caps_ff);
             ++level_sequence;
             snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
@@ -386,11 +403,32 @@ static VOID_T mc1081_task(VOID_T *arg)
                 (void)set_water_left(water_level_report_percent());
             }
         }
-        /* 同一条串口日志携带读数、固件水位、有效帧序号和标定标识。 */
-        // TAL_PR_DEBUG("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u | Level=%s | Seq=%u | Cal=%s",
-        //              cap_text[0], cap_text[1], cap_text[2], temp_text,
-        //              rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u,
-        //              level_text, (unsigned)level_sequence, WATER_LEVEL_CAL_ID);
+        /* 调试输出限速到 5 Hz，不改变传感器采样和 DP 上报频率。 */
+        if (now_ms - last_log_ms >= 200u) {
+            last_log_ms = now_ms;
+            char dp_text[4] = "--";
+            if (level_valid) snprintf(dp_text, sizeof(dp_text), "%u", (unsigned)water_level_report_percent());
+            /* 每条水位采样日志同时带出当前空杯/满杯标定值，便于上位机核对算法基准。 */
+            uint32_t empty_ff[WATER_LEVEL_CHANNEL_COUNT];
+            uint32_t full_ff[WATER_LEVEL_CHANNEL_COUNT];
+            char empty_text[48];
+            char full_text[48];
+            water_level_get_calibration(WATER_LEVEL_CAL_EMPTY, empty_ff);
+            water_level_get_calibration(WATER_LEVEL_CAL_FULL, full_ff);
+            snprintf(empty_text, sizeof(empty_text), "%u.%03u,%u.%03u,%u.%03u",
+                     (unsigned)(empty_ff[0] / 1000u), (unsigned)(empty_ff[0] % 1000u),
+                     (unsigned)(empty_ff[1] / 1000u), (unsigned)(empty_ff[1] % 1000u),
+                     (unsigned)(empty_ff[2] / 1000u), (unsigned)(empty_ff[2] % 1000u));
+            snprintf(full_text, sizeof(full_text), "%u.%03u,%u.%03u,%u.%03u",
+                     (unsigned)(full_ff[0] / 1000u), (unsigned)(full_ff[0] % 1000u),
+                     (unsigned)(full_ff[1] / 1000u), (unsigned)(full_ff[1] % 1000u),
+                     (unsigned)(full_ff[2] / 1000u), (unsigned)(full_ff[2] % 1000u));
+            TAL_PR_NOTICE("MC1081 C2=%s | C3=%s | C4=%s | Temp=%s | Ref=%u | Level=%s | DP10=%s | Seq=%u | Cal=%s | Empty=%s | Full=%s",
+                          cap_text[0], cap_text[1], cap_text[2], temp_text,
+                          rt == OPRT_OK ? (unsigned)sample.raw_reference : 0u,
+                          level_text, dp_text, (unsigned)level_sequence,
+                          runtime_calibrated ? "runtime" : WATER_LEVEL_CAL_ID, empty_text, full_text);
+        }
         /* 温度或电容通信失败、转换卡住时，下轮重新配置；计数异常不重置。 */
         if (temp_rt != OPRT_OK || (rt != OPRT_OK && rt != OPRT_COM_ERROR)) {
             sg_ready = FALSE;

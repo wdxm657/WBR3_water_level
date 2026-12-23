@@ -93,49 +93,49 @@ STATIC OPERATE_RET dp_enqueue(DP_MSG_T *msg)
 STATIC VOID_T trace_obj(CONST CHAR_T *direction, CONST CHAR_T *reason,
                         CONST TY_OBJ_DP_S *dp, OPERATE_RET rt)
 {
-    UINT_T id = dp->dpid;
-    switch (dp->type) {
-    case PROP_BOOL:
-        TAL_PR_DEBUG("DP %s %s id=%u bool=%u rt=%d", direction, reason, id, (UINT_T)dp->value.dp_bool, rt);
-        break;
-    case PROP_VALUE:
-        TAL_PR_DEBUG("DP %s %s id=%u value=%d rt=%d", direction, reason, id, dp->value.dp_value, rt);
-        break;
-    case PROP_ENUM:
-        TAL_PR_DEBUG("DP %s %s id=%u enum_index=%u rt=%d", direction, reason, id, dp->value.dp_enum, rt);
-        break;
-    case PROP_BITMAP:
-        TAL_PR_DEBUG("DP %s %s id=%u bitmap=0x%x rt=%d", direction, reason, id, dp->value.dp_bitmap, rt);
-        break;
-    default:
-        TAL_PR_DEBUG("DP %s %s id=%u type=%u rt=%d", direction, reason, id, (UINT_T)dp->type, rt);
-        break;
-    }
+    // UINT_T id = dp->dpid;
+    // switch (dp->type) {
+    // case PROP_BOOL:
+    //     TAL_PR_DEBUG("DP %s %s id=%u bool=%u rt=%d", direction, reason, id, (UINT_T)dp->value.dp_bool, rt);
+    //     break;
+    // case PROP_VALUE:
+    //     TAL_PR_DEBUG("DP %s %s id=%u value=%d rt=%d", direction, reason, id, dp->value.dp_value, rt);
+    //     break;
+    // case PROP_ENUM:
+    //     TAL_PR_DEBUG("DP %s %s id=%u enum_index=%u rt=%d", direction, reason, id, dp->value.dp_enum, rt);
+    //     break;
+    // case PROP_BITMAP:
+    //     TAL_PR_DEBUG("DP %s %s id=%u bitmap=0x%x rt=%d", direction, reason, id, dp->value.dp_bitmap, rt);
+    //     break;
+    // default:
+    //     TAL_PR_DEBUG("DP %s %s id=%u type=%u rt=%d", direction, reason, id, (UINT_T)dp->type, rt);
+    //     break;
+    // }
 }
 
 STATIC VOID_T trace_raw(CONST CHAR_T *direction, CONST CHAR_T *reason, UINT8_T dpid,
                         CONST UINT8_T *data, UINT_T len, OPERATE_RET rt)
 {
-    STATIC CONST CHAR_T digits[] = "0123456789abcdef";
-    CHAR_T hex[2 * RAW_PREVIEW_MAX + 1] = {0};
-    UINT_T i;
-    for (i = 0; data != NULL && i < len && i < RAW_PREVIEW_MAX; ++i) {
-        hex[2 * i] = digits[data[i] >> 4];
-        hex[2 * i + 1] = digits[data[i] & 0x0f];
-    }
-    TAL_PR_DEBUG("DP %s %s id=%u raw len=%u hex=%s%s rt=%d", direction, reason,
-                 (UINT_T)dpid, len, hex, data != NULL && len > RAW_PREVIEW_MAX ? "..." : "", rt);
+    // STATIC CONST CHAR_T digits[] = "0123456789abcdef";
+    // CHAR_T hex[2 * RAW_PREVIEW_MAX + 1] = {0};
+    // UINT_T i;
+    // for (i = 0; data != NULL && i < len && i < RAW_PREVIEW_MAX; ++i) {
+    //     hex[2 * i] = digits[data[i] >> 4];
+    //     hex[2 * i + 1] = digits[data[i] & 0x0f];
+    // }
+    // TAL_PR_DEBUG("DP %s %s id=%u raw len=%u hex=%s%s rt=%d", direction, reason,
+    //              (UINT_T)dpid, len, hex, data != NULL && len > RAW_PREVIEW_MAX ? "..." : "", rt);
 }
 
 /* RX 日志仅表示收到数据，是否接受由后续校验决定。 */
 STATIC VOID_T dp_debug_rx_obj(CONST TY_OBJ_DP_S *dp)
 {
-    // trace_obj("RX", "received", dp, OPRT_OK);
+    trace_obj("RX", "received", dp, OPRT_OK);
 }
 
 STATIC VOID_T dp_debug_rx_raw(UINT8_T dpid, CONST UINT8_T *data, UINT_T len)
 {
-    // trace_raw("RX", "received", dpid, data, len, OPRT_OK);
+    trace_raw("RX", "received", dpid, data, len, OPRT_OK);
 }
 
 /* 批量提交后逐条记录 TX；返回码是 SDK 接口结果，不是云端确认。 */
