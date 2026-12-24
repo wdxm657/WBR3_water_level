@@ -84,6 +84,8 @@ class DpUartWindow(QWidget):
 
         self.motor_on_button = QPushButton("打开水泵")
         self.motor_off_button = QPushButton("关闭水泵")
+        for button in (self.motor_on_button, self.motor_off_button):
+            button.setToolTip("仅台架直控固件可用；正常运行请通过 APP 总开关和出水模式控制")
         self.uv_on_button = QPushButton("打开紫外灯")
         self.uv_off_button = QPushButton("关闭紫外灯")
         self.io_row = QHBoxLayout()
@@ -226,6 +228,11 @@ class DpUartWindow(QWidget):
             if self.pending_reply and (matched or response.startswith("ERR ")):
                 if response.startswith("OK IO STATUS "):
                     self.io_status_received.emit(response)
+                elif matched and response in ("OK IO MOTOR 0", "OK IO MOTOR 1"):
+                    # 设备确认 QG 锁存后直接刷新水泵卡片，无需等待日志串口。
+                    self.io_status_received.emit(f"OK IO STATUS MOTOR={response[-1]}")
+                if response == "ERR IO MOTOR APP_CONTROLLED":
+                    self.log.appendPlainText("当前水泵由 APP 业务接管，请通过总开关和出水模式控制。")
                 if response == "ERR OFFLINE":
                     self.log.appendPlainText("设备 MQTT 未就绪，联网后重试。")
                 if response.endswith(" QUEUED"):

@@ -3,7 +3,7 @@
 
 #include "tuya_cloud_types.h"
 
-/* 关闭后仅初始化移位寄存器并写入全灭。 */
+/* 关闭后不启动逐灯测试，QG 仍可正常控制水泵。 */
 #ifndef WATER_LED_595_BLINK_ENABLE
 #define WATER_LED_595_BLINK_ENABLE 1
 #endif
@@ -13,7 +13,12 @@
 #define WATER_LED_595_ACTIVE_LOW 0
 #endif
 
-/* 上电清屏，随后按配置启动逐灯测试任务。 */
+/* 初始化 74HC595，并锁存 LED 全灭、水泵关闭的状态。 */
+OPERATE_RET water_595_init(VOID_T);
+/* QG 水泵接口；可读取最近一次成功锁存的逻辑状态。 */
+OPERATE_RET water_595_motor_set(BOOL_T enable);
+OPERATE_RET water_595_motor_get(BOOL_T *enable);
+/* 按配置启动逐灯测试任务。 */
 OPERATE_RET water_led_595_start(VOID_T);
 
 #endif

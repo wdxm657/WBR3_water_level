@@ -1,5 +1,7 @@
 #include "led_74hc595.h"
+#include "board_io.h"
 #include "tal_log.h"
+#include "tal_mutex.h"
 #include "tal_system.h"
 #include "tal_thread.h"
 #include "tkl_gpio.h"
@@ -15,19 +17,24 @@
 #define LED_595_B       (1u << 4) /* QE */
 #define LED_595_G       (1u << 5) /* QF */
 #define LED_595_MASK (LED_595_ALARM_R | LED_595_ALARM_G | LED_595_3MM_R | LED_595_B | LED_595_G)
+#define WATER_595_MOTOR_QG (1u << 6) /* QG */
 #define LED_595_TEST_ON_MS 500u
 #define LED_595_TEST_OFF_MS 200u
 
 /* 沿用平台 SDK 的微秒延时，留足移位和锁存脉宽。 */
 extern void rtw_udelay_os(int us);
 
-static OPERATE_RET led_595_write(UINT8_T leds_on)
+/* 影子状态保存逻辑开关值；同一把锁保护状态和完整移位/锁存事务。 */
+static MUTEX_HANDLE sg_595_lock;
+static UINT8_T sg_595_outputs;
+
+static OPERATE_RET water_595_shift(UINT8_T value)
 {
     OPERATE_RET rt;
-    UINT8_T value = leds_on & LED_595_MASK;
 #if WATER_LED_595_ACTIVE_LOW
     value ^= LED_595_MASK;
 #endif
+    if (WATER_MOTOR_OFF_LEVEL == TUYA_GPIO_LEVEL_HIGH) value ^= WATER_595_MOTOR_QG;
 
     TUYA_CALL_ERR_RETURN(tkl_gpio_write(LED_595_RCK, TUYA_GPIO_LEVEL_LOW));
     /* 先发最高位，使 bit0 对应 QA；每次只在 RCK 上升沿更新并行输出。 */
@@ -42,23 +49,69 @@ static OPERATE_RET led_595_write(UINT8_T leds_on)
     TUYA_CALL_ERR_RETURN(tkl_gpio_write(LED_595_SCK, TUYA_GPIO_LEVEL_LOW));
     TUYA_CALL_ERR_RETURN(tkl_gpio_write(LED_595_RCK, TUYA_GPIO_LEVEL_HIGH));
     rtw_udelay_os(1);
-    return tkl_gpio_write(LED_595_RCK, TUYA_GPIO_LEVEL_LOW);
+    /* 此时并行输出已生效；RCK 留在高电平，下次移位前再拉低。 */
+    return OPRT_OK;
+}
+
+OPERATE_RET water_595_init(VOID_T)
+{
+    OPERATE_RET rt;
+    const TUYA_GPIO_BASE_CFG_T output = {
+        .mode = TUYA_GPIO_PUSH_PULL,
+        .direct = TUYA_GPIO_OUTPUT,
+        .level = TUYA_GPIO_LEVEL_LOW,
+    };
+    if (sg_595_lock != NULL) return OPRT_OK;
+    TUYA_CALL_ERR_RETURN(tkl_gpio_init(LED_595_RCK, &output));
+    TUYA_CALL_ERR_RETURN(tkl_gpio_init(LED_595_SCK, &output));
+    TUYA_CALL_ERR_RETURN(tkl_gpio_init(LED_595_SER, &output));
+    TUYA_CALL_ERR_RETURN(water_595_shift(0));
+    return tal_mutex_create_init(&sg_595_lock);
+}
+
+/* 只修改指定输出位：LED 测试不影响水泵，水泵命令也不改变 LED。 */
+static OPERATE_RET water_595_update(UINT8_T mask, UINT8_T bits)
+{
+    OPERATE_RET rt;
+    if (sg_595_lock == NULL) return OPRT_RESOURCE_NOT_READY;
+    TUYA_CALL_ERR_RETURN(tal_mutex_lock(sg_595_lock));
+    UINT8_T next = (sg_595_outputs & ~mask) | (bits & mask);
+    rt = water_595_shift(next);
+    if (rt == OPRT_OK) sg_595_outputs = next;
+    tal_mutex_unlock(sg_595_lock);
+    return rt;
+}
+
+OPERATE_RET water_595_motor_set(BOOL_T enable)
+{
+    return water_595_update(WATER_595_MOTOR_QG, enable ? WATER_595_MOTOR_QG : 0u);
+}
+
+OPERATE_RET water_595_motor_get(BOOL_T *enable)
+{
+    OPERATE_RET rt;
+    if (enable == NULL) return OPRT_INVALID_PARM;
+    if (sg_595_lock == NULL) return OPRT_RESOURCE_NOT_READY;
+    TUYA_CALL_ERR_RETURN(tal_mutex_lock(sg_595_lock));
+    *enable = (sg_595_outputs & WATER_595_MOTOR_QG) != 0;
+    tal_mutex_unlock(sg_595_lock);
+    return OPRT_OK;
 }
 
 #if WATER_LED_595_BLINK_ENABLE
 static THREAD_HANDLE sg_led_thread;
 
-/* 每次锁存仅置位一路，点亮结束后清屏，便于辨认下一路。 */
+/* 每次只点亮一路 LED，结束后熄灭 LED，始终保留水泵状态。 */
 static VOID_T led_595_test_one(UINT8_T mask, const CHAR_T *name)
 {
-    OPERATE_RET rt = led_595_write(mask);
+    OPERATE_RET rt = water_595_update(LED_595_MASK, mask);
     if (rt == OPRT_OK) {
         TAL_PR_NOTICE("74HC595 test: %s", name);
         tal_system_sleep(LED_595_TEST_ON_MS);
     } else {
         TAL_PR_ERR("74HC595 test failed: %s rt=%d", name, rt);
     }
-    rt = led_595_write(0);
+    rt = water_595_update(LED_595_MASK, 0);
     if (rt != OPRT_OK) TAL_PR_ERR("74HC595 all off failed rt=%d", rt);
     tal_system_sleep(LED_595_TEST_OFF_MS);
 }
@@ -106,11 +159,7 @@ static VOID_T led_595_blink_task(VOID_T *arg)
 OPERATE_RET water_led_595_start(VOID_T)
 {
     OPERATE_RET rt;
-    const TUYA_GPIO_BASE_CFG_T output = {
-        .mode = TUYA_GPIO_PUSH_PULL,
-        .direct = TUYA_GPIO_OUTPUT,
-        .level = TUYA_GPIO_LEVEL_LOW,
-    };
+    TUYA_CALL_ERR_RETURN(water_595_init());
 #if WATER_LED_595_BLINK_ENABLE
     THREAD_CFG_T cfg = {
         .thrdname = "led595",
@@ -118,12 +167,6 @@ OPERATE_RET water_led_595_start(VOID_T)
         .stackDepth = 2048,
     };
     if (sg_led_thread != NULL) return OPRT_OK;
-#endif
-    TUYA_CALL_ERR_RETURN(tkl_gpio_init(LED_595_RCK, &output));
-    TUYA_CALL_ERR_RETURN(tkl_gpio_init(LED_595_SCK, &output));
-    TUYA_CALL_ERR_RETURN(tkl_gpio_init(LED_595_SER, &output));
-    TUYA_CALL_ERR_RETURN(led_595_write(0));
-#if WATER_LED_595_BLINK_ENABLE
     return tal_thread_create_and_start(&sg_led_thread, NULL, NULL, led_595_blink_task, NULL, &cfg);
 #else
     return OPRT_OK;

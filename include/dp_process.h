@@ -37,7 +37,10 @@ enum {
     WATER_FAULT_EXCESSIVE_INTAKE     = 1u << 5,
 };
 
-/* 注册 SDK 回调前调用一次，初始化状态互斥锁。 */
+/* DP2 固件枚举下标，对应产品定义 Continuous / Motion_Activated。 */
+enum { WATER_MODE_CONTINUOUS = 0, WATER_MODE_MOTION = 1 };
+
+/* DB 初始化后、注册 SDK 回调前调用，恢复用户设置并启动 DP 线程。 */
 OPERATE_RET dp_process_init(VOID_T);
 /* 对象 DP 下发复制后排入 DP 工作队列；回调不直接执行 SDK 上报。 */
 VOID_T dp_obj_process(CONST TY_OBJ_DP_S *dps, UINT_T count);
@@ -50,6 +53,8 @@ OPERATE_RET dp_sync_state(VOID_T);
 
 /* 读取缓存中的可写设置；枚举返回的是 JSON 下标。 */
 OPERATE_RET dp_get_setting(WATER_DP_ID_E dpid, INT_T *value);
+/* 同时读取 DP1/DP2，供水泵状态机使用。 */
+OPERATE_RET dp_get_pump_settings(BOOL_T *power, INT_T *mode);
 
 /* 排队上报本地采集的只读数值或位图；返回值表示入队结果。 */
 OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value);

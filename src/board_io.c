@@ -1,4 +1,6 @@
 #include "board_io.h"
+#include "led_74hc595.h"
+#include "dp_process.h"
 #include "tal_log.h"
 #include "tal_system.h"
 #include "tal_thread.h"
@@ -7,13 +9,13 @@
 
 #define WATER_INPUT_POLL_MS 50
 #define WATER_INPUT_STATUS_LOG_MS 1000u
+#define WATER_RADAR_STOP_DELAY_MS 10000u
+#define WATER_MOTOR_RETRY_MS 1000u
 
 /* 分别记录初始化结果，某个 IO 失败不影响其他 IO 的使用。 */
-static BOOL_T sg_motor_ready;
 static BOOL_T sg_uv_ready;
 static BOOL_T sg_hall_ready;
 static BOOL_T sg_radar_ready;
-static BOOL_T sg_motor_enabled;
 static BOOL_T sg_uv_enabled;
 static THREAD_HANDLE sg_input_thread;
 
@@ -24,8 +26,6 @@ OPERATE_RET water_board_io_init(VOID_T)
         const CHAR_T *name;
         TUYA_GPIO_BASE_CFG_T config;
     } pins[] = {
-        {WATER_MOTOR_CON_PIN, "Motor_CON", { .mode = TUYA_GPIO_PUSH_PULL,
-            .direct = TUYA_GPIO_OUTPUT, .level = WATER_MOTOR_OFF_LEVEL }},
         {WATER_UV_CON_PIN, "UV_CON", { .mode = TUYA_GPIO_PUSH_PULL,
             .direct = TUYA_GPIO_OUTPUT, .level = WATER_UV_OFF_LEVEL }},
         /* HALL 与雷达 O 先按外部电路驱动的输入配置，不加内部上下拉。 */
@@ -33,12 +33,13 @@ OPERATE_RET water_board_io_init(VOID_T)
         {WATER_RADAR_O_PIN, "O", { .mode = TUYA_GPIO_HIGH_IMPEDANCE, .direct = TUYA_GPIO_INPUT }},
         /* K1 由 app_key_init 配置，避免重复初始化。 */
     };
-    OPERATE_RET result = OPRT_OK;
+    /* PA7 仅配置为雷达输入；水泵在 74HC595 初始化时默认关闭。 */
+    OPERATE_RET result = water_595_init();
+    if (result != OPRT_OK) TAL_PR_ERR("74HC595 QG init failed rt=%d", result);
     /* 单个 IO 初始化失败时仍继续配置其他 IO，返回首个错误。 */
     for (UINT_T i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
         OPERATE_RET rt = tkl_gpio_init(pins[i].pin, &pins[i].config);
         switch (pins[i].pin) {
-        case WATER_MOTOR_CON_PIN: sg_motor_ready = (rt == OPRT_OK); break;
         case WATER_UV_CON_PIN:    sg_uv_ready = (rt == OPRT_OK); break;
         case WATER_HALL_PIN:      sg_hall_ready = (rt == OPRT_OK); break;
         case WATER_RADAR_O_PIN:   sg_radar_ready = (rt == OPRT_OK); break;
@@ -64,10 +65,13 @@ static OPERATE_RET board_output_set(TUYA_GPIO_NUM_E pin, BOOL_T ready, BOOL_T en
 
 OPERATE_RET water_board_motor_set(BOOL_T enable)
 {
-    OPERATE_RET rt = board_output_set(WATER_MOTOR_CON_PIN, sg_motor_ready, enable, WATER_MOTOR_OFF_LEVEL);
-    /* 输出状态同步打印，方便上位机直接显示水泵当前状态。 */
-    if (rt == OPRT_OK) sg_motor_enabled = enable;
-    TAL_PR_NOTICE("Motor_CON state=%u rt=%d", enable ? 1u : 0u, rt);
+    OPERATE_RET rt = water_595_motor_set(enable);
+    /* 仅在锁存成功后打印状态，避免上位机误显示为已切换。 */
+    if (rt == OPRT_OK) {
+        TAL_PR_NOTICE("Motor_CON state=%u output=74HC595_QG rt=%d", enable ? 1u : 0u, rt);
+    } else {
+        TAL_PR_ERR("Motor_CON QG write failed rt=%d", rt);
+    }
     return rt;
 }
 
@@ -102,9 +106,8 @@ OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor
     rt = tkl_gpio_read(WATER_RADAR_O_PIN, &level);
     if (rt != OPRT_OK) return rt;
     *radar = (level == TUYA_GPIO_LEVEL_HIGH);
-    *motor = sg_motor_enabled;
     *uv = sg_uv_enabled;
-    return OPRT_OK;
+    return water_595_motor_get(motor);
 }
 
 typedef struct {
@@ -136,16 +139,75 @@ static VOID_T board_input_poll(TUYA_GPIO_NUM_E pin, CONST CHAR_T *name,
         /* 首次、变化和每秒刷新一次，串口工具晚打开也能拿到当前 IO 值。 */
         TAL_PR_NOTICE("%s PA%u level=%d", name, (unsigned)pin,
                       level == TUYA_GPIO_LEVEL_HIGH ? 1 : 0);
-        state->last_level = level;
         state->last_log_ms = now_ms;
-        state->have_level = TRUE;
     }
+    state->last_level = level;
+    state->have_level = TRUE;
 }
+
+#if !WATER_MOTOR_UART_DIRECT_DEBUG
+typedef struct {
+    BOOL_T motion_active;
+    BOOL_T low_timing;
+    UINT32_T low_since_ms;
+    BOOL_T write_failed;
+    BOOL_T failed_target;
+    UINT32_T last_write_ms;
+} WATER_PUMP_STATE_T;
+
+/* 只由输入任务调用；关机或离开感应模式时丢弃上一次感应与计时。 */
+static BOOL_T water_pump_target(WATER_PUMP_STATE_T *state, BOOL_T power, INT_T mode,
+                                BOOL_T radar_valid, BOOL_T radar_high, UINT32_T now_ms)
+{
+    if (!power || mode != WATER_MODE_MOTION || !radar_valid) {
+        state->motion_active = FALSE;
+        state->low_timing = FALSE;
+        return power && mode == WATER_MODE_CONTINUOUS;
+    }
+    if (radar_high) {
+        state->motion_active = TRUE;
+        state->low_timing = FALSE;
+    } else if (state->motion_active) {
+        if (!state->low_timing) {
+            state->low_since_ms = now_ms;
+            state->low_timing = TRUE;
+        } else if (now_ms - state->low_since_ms >= WATER_RADAR_STOP_DELAY_MS) {
+            state->motion_active = FALSE;
+            state->low_timing = FALSE;
+        }
+    }
+    return state->motion_active;
+}
+
+static VOID_T water_pump_poll(WATER_PUMP_STATE_T *state, const BOARD_INPUT_STATE_T *radar)
+{
+    BOOL_T power = FALSE;
+    INT_T mode = WATER_MODE_CONTINUOUS;
+    if (dp_get_pump_settings(&power, &mode) != OPRT_OK) power = FALSE;
+    UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
+    BOOL_T target = water_pump_target(state, power, mode, radar->have_level,
+                                     radar->last_level == TUYA_GPIO_LEVEL_HIGH, now_ms);
+    BOOL_T running;
+    if (water_595_motor_get(&running) == OPRT_OK && running == target) {
+        state->write_failed = FALSE;
+        return;
+    }
+    /* 输出异常限速重试；切换目标（尤其关机）时不等待重试间隔。 */
+    if (state->write_failed && state->failed_target == target &&
+        now_ms - state->last_write_ms < WATER_MOTOR_RETRY_MS) return;
+    state->last_write_ms = now_ms;
+    state->failed_target = target;
+    state->write_failed = water_board_motor_set(target) != OPRT_OK;
+}
+#endif
 
 static VOID_T board_input_task(VOID_T *arg)
 {
     BOARD_INPUT_STATE_T hall = {0};
     BOARD_INPUT_STATE_T radar = {0};
+#if !WATER_MOTOR_UART_DIRECT_DEBUG
+    WATER_PUMP_STATE_T pump = {0};
+#endif
     (void)arg;
 
     for (;;) {
@@ -153,6 +215,9 @@ static VOID_T board_input_task(VOID_T *arg)
         /* 共用轮询周期；某一路初始化失败时仍检测另一路。 */
         if (sg_hall_ready) board_input_poll(WATER_HALL_PIN, "HALL", &hall);
         if (sg_radar_ready) board_input_poll(WATER_RADAR_O_PIN, "Radar O", &radar);
+#if !WATER_MOTOR_UART_DIRECT_DEBUG
+        water_pump_poll(&pump, &radar);
+#endif
         tal_system_sleep(WATER_INPUT_POLL_MS);
     }
 }
@@ -164,7 +229,6 @@ OPERATE_RET water_board_input_start(VOID_T)
         .priority = THREAD_PRIO_6,
         .stackDepth = 2048,
     };
-    if (!sg_hall_ready && !sg_radar_ready) return OPRT_RESOURCE_NOT_READY;
     if (sg_input_thread != NULL) return OPRT_OK;
     return tal_thread_create_and_start(&sg_input_thread, NULL, NULL, board_input_task, NULL, &cfg);
 }

@@ -5,7 +5,12 @@
 #include "tal_memory.h"
 #include "tal_queue.h"
 #include "tal_thread.h"
+#include "tal_system.h"
 #include "water_stack_monitor.h"
+#include "tuya_ws_db.h"
+
+#include <stddef.h>
+#include <string.h>
 
 /* 区分可写设置、只读遥测和一次性动作。 */
 typedef enum { DP_SETTING, DP_TELEMETRY, DP_ACTION } DP_ROLE_E;
@@ -53,6 +58,85 @@ STATIC CONST DP_SPEC_T sg_specs[DP_COUNT] = { DP_SPECS(DP_SPEC) };
 STATIC INT_T sg_values[DP_COUNT];
 STATIC BOOL_T sg_valid[DP_COUNT];
 STATIC MUTEX_HANDLE sg_lock;
+
+/* 只保存用户可写设置，按 DP ID 存储，不依赖规格表的排列顺序。 */
+#define WATER_SETTINGS_KV_KEY "water_user_cfg_v1"
+#define WATER_SETTINGS_KV_VERSION 1u
+#define WATER_SETTINGS_KV_RETRY_MS 5000u
+
+typedef struct {
+    UINT32_T version;
+    UINT32_T count;
+    struct { UINT32_T id; INT32_T value; } entries[DP_COUNT];
+    UINT32_T checksum;
+} WATER_SETTINGS_RECORD_T;
+
+/* 初始化完成后，只有 DP 分发线程写设置及 KV；读者仍通过 sg_lock 取快照。 */
+STATIC BOOL_T sg_settings_dirty;
+STATIC UINT32_T sg_settings_last_save_ms;
+
+STATIC UINT32_T settings_checksum(CONST WATER_SETTINGS_RECORD_T *record)
+{
+    CONST BYTE_T *bytes = (CONST BYTE_T *)record;
+    UINT32_T hash = 2166136261u;
+    for (size_t i = 0; i < offsetof(WATER_SETTINGS_RECORD_T, checksum); ++i) {
+        hash = (hash ^ bytes[i]) * 16777619u;
+    }
+    return hash;
+}
+
+STATIC VOID_T settings_load(VOID_T)
+{
+    BYTE_T *data = NULL;
+    UINT_T len = 0;
+    WATER_SETTINGS_RECORD_T record;
+    OPERATE_RET rt = wd_common_read(WATER_SETTINGS_KV_KEY, &data, &len);
+    if (rt != OPRT_OK || data == NULL || len != sizeof(record)) {
+        if (data != NULL) (void)wd_common_free_data(data);
+        TAL_PR_NOTICE("Water settings KV unavailable; use defaults rt=%d len=%u", rt, len);
+        return;
+    }
+    memcpy(&record, data, sizeof(record));
+    (void)wd_common_free_data(data);
+    if (record.version != WATER_SETTINGS_KV_VERSION || record.count > DP_COUNT ||
+        record.checksum != settings_checksum(&record)) {
+        TAL_PR_WARN("Water settings KV invalid; use defaults");
+        return;
+    }
+    for (UINT_T i = 0; i < record.count; ++i) {
+        for (UINT_T j = 0; j < DP_COUNT; ++j) {
+            if (sg_specs[j].role == DP_SETTING && record.entries[i].id == (UINT_T)sg_specs[j].id &&
+                record.entries[i].value >= 0 && record.entries[i].value <= sg_specs[j].max) {
+                sg_values[j] = record.entries[i].value;
+                break;
+            }
+        }
+    }
+    TAL_PR_NOTICE("Water settings restored power=%d mode=%d",
+                  sg_values[IDX_WATER_DP_SWITCH], sg_values[IDX_WATER_DP_WORK_MODE]);
+}
+
+STATIC VOID_T settings_save(VOID_T)
+{
+    if (!sg_settings_dirty) return;
+    WATER_SETTINGS_RECORD_T record = { .version = WATER_SETTINGS_KV_VERSION };
+    for (UINT_T i = 0; i < DP_COUNT; ++i) {
+        if (sg_specs[i].role != DP_SETTING) continue;
+        record.entries[record.count].id = sg_specs[i].id;
+        record.entries[record.count++].value = sg_values[i];
+    }
+    record.checksum = settings_checksum(&record);
+    sg_settings_last_save_ms = (UINT32_T)tal_system_get_millisecond();
+    /* 不持有状态锁写 Flash；失败保留脏标记，供分发线程定时重试。 */
+    OPERATE_RET rt = wd_common_write(WATER_SETTINGS_KV_KEY, (CONST BYTE_T *)&record, sizeof(record));
+    if (rt == OPRT_OK) {
+        sg_settings_dirty = FALSE;
+        TAL_PR_NOTICE("Water settings saved power=%d mode=%d",
+                      sg_values[IDX_WATER_DP_SWITCH], sg_values[IDX_WATER_DP_WORK_MODE]);
+    } else {
+        TAL_PR_WARN("Water settings KV save failed rt=%d; will retry", rt);
+    }
+}
 
 typedef enum { DP_TX_NORMAL, DP_TX_FORCE, DP_TX_QUERY } DP_TX_MODE_E;
 
@@ -163,6 +247,7 @@ OPERATE_RET dp_process_init(VOID_T)
     if (sg_dp_thread != NULL) return OPRT_OK;
     OPERATE_RET rt = tal_mutex_create_init(&sg_lock);
     if (rt != OPRT_OK) return rt;
+    settings_load();
     rt = tal_queue_create_init(&sg_dp_queue, sizeof(DP_MSG_T), DP_QUEUE_DEPTH);
     if (rt == OPRT_OK) {
         rt = tal_thread_create_and_start(&sg_dp_thread, NULL, NULL,
@@ -245,6 +330,7 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
     TY_OBJ_DP_S reply[DP_COUNT];
     UINT_T i, reply_count = 0;
     BOOL_T report_filter_status = FALSE;
+    BOOL_T settings_changed = FALSE;
 
     if (tal_mutex_lock(sg_lock) != OPRT_OK) {
         return;
@@ -270,8 +356,9 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
             /* DP110 是瞬时触发按钮，true 请求重报滤芯状态，按钮回报 false。 */
             report_filter_status |= value != 0;
             sg_values[idx] = FALSE;
-        } else {
+        } else if (sg_values[idx] != value) {
             sg_values[idx] = value;
+            settings_changed = TRUE;
         }
         applied[idx] = TRUE;
     }
@@ -286,6 +373,10 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
         }
     }
     tal_mutex_unlock(sg_lock);
+    if (settings_changed) {
+        sg_settings_dirty = TRUE;
+        settings_save();
+    }
     if (reply_count != 0) {
         log_report_error(dp_debug_report_obj("echo", DP_TX_FORCE, reply, reply_count));
     }
@@ -407,6 +498,19 @@ OPERATE_RET dp_get_setting(WATER_DP_ID_E dpid, INT_T *value)
     return OPRT_OK;
 }
 
+/* 同一把锁读取开关和模式，避免 APP 批量下发时读到混合状态。 */
+OPERATE_RET dp_get_pump_settings(BOOL_T *power, INT_T *mode)
+{
+    if (power == NULL || mode == NULL) return OPRT_INVALID_PARM;
+    if (sg_lock == NULL) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = tal_mutex_lock(sg_lock);
+    if (rt != OPRT_OK) return rt;
+    *power = sg_values[IDX_WATER_DP_SWITCH] != 0;
+    *mode = sg_values[IDX_WATER_DP_WORK_MODE];
+    tal_mutex_unlock(sg_lock);
+    return OPRT_OK;
+}
+
 /* 先校验再入队，非法参数可立即反馈给 UART 或业务调用方。 */
 STATIC OPERATE_RET enqueue_report(WATER_DP_ID_E dpid, INT_T value, BOOL_T telemetry)
 {
@@ -429,9 +533,14 @@ STATIC OPERATE_RET process_report(UINT_T i, INT_T value, BOOL_T telemetry)
     TY_OBJ_DP_S dp = make_dp(i, value);
     OPERATE_RET rt = tal_mutex_lock(sg_lock);
     if (rt != OPRT_OK) return rt;
+    BOOL_T settings_changed = sg_specs[i].role == DP_SETTING && sg_values[i] != value;
     sg_values[i] = value;
     if (sg_specs[i].role == DP_TELEMETRY) sg_valid[i] = TRUE;
     tal_mutex_unlock(sg_lock);
+    if (settings_changed) {
+        sg_settings_dirty = TRUE;
+        settings_save();
+    }
     return dp_debug_report_obj(telemetry ? "telemetry" : "set",
                                telemetry ? DP_TX_NORMAL : DP_TX_FORCE, &dp, 1);
 }
@@ -546,6 +655,10 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
     UINT32_T heap_log_ms = 0;
     (void)arg;
     for (;;) {
+        if (sg_settings_dirty && (UINT32_T)tal_system_get_millisecond() - sg_settings_last_save_ms >=
+                                 WATER_SETTINGS_KV_RETRY_MS) {
+            settings_save();
+        }
         OPERATE_RET fetch_rt = tal_queue_fetch(sg_dp_queue, &msg, 5000u);
         if (fetch_rt == OPRT_OK) {
             switch (msg.type) {

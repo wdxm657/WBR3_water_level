@@ -65,7 +65,7 @@ STATIC VOID_T handle_uart_command(CONST CHAR_T *line)
         uart_reply(status_reply);
         return;
     }
-    /* IO MOTOR/UV <0|1> 直接控制板级输出，不经过 MQTT/DP。 */
+    /* 默认不允许调试命令绕过自动水泵逻辑；UV 仍可直接调试。 */
     if (strncmp(line, "IO MOTOR ", 9) == 0 || strncmp(line, "IO UV ", 6) == 0) {
         BOOL_T motor = strncmp(line, "IO MOTOR ", 9) == 0;
         CONST CHAR_T *value_text = line + (motor ? 9 : 6);
@@ -75,6 +75,12 @@ STATIC VOID_T handle_uart_command(CONST CHAR_T *line)
             uart_reply("ERR IO VALUE\r\n");
             return;
         }
+#if !WATER_MOTOR_UART_DIRECT_DEBUG
+        if (motor) {
+            uart_reply("ERR IO MOTOR APP_CONTROLLED\r\n");
+            return;
+        }
+#endif
         BOOL_T enable = (*value_text == '1');
         io_rt = motor ? water_board_motor_set(enable) : water_board_uv_set(enable);
         if (io_rt == OPRT_OK) {

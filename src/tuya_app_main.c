@@ -549,20 +549,19 @@ STATIC VOID_T user_main(VOID_T)
 
     /* Initialization device */
     TAL_PR_DEBUG("device_init in");
-    /* 基础 GPIO 配置保留；下面四个线程启动入口先逐项注释，便于单独测试。 */
+    /* 首先初始化板级输出，水泵保持关闭，直到恢复用户配置。 */
     TUYA_CALL_ERR_LOG(water_board_io_init());
-    TUYA_CALL_ERR_LOG(water_board_input_start()); /* HALL/雷达线程 */
     TUYA_CALL_ERR_LOG(water_led_595_start());     /* 74HC595 LED 测试线程 */
     app_key_init(WATER_K1_PIN);                   /* K1 按键线程 */
     water_mc1081_start();                         /* MC1081采样线程，独立于 __soc_device_init */
 
-    /* DP 状态锁成功创建后，才允许注册 SDK 回调。 */
+    /* DB 已初始化，先恢复 DP 设置，再启动水泵控制及 SDK 回调。 */
     TUYA_CALL_ERR_LOG(dp_process_init());
     if (rt == OPRT_OK) {
+        TUYA_CALL_ERR_LOG(water_board_input_start()); /* HALL/雷达及水泵状态机 */
         TUYA_CALL_ERR_LOG(__soc_device_init());
     }
     (void)rt;
-    /* 业务线程当前均未启动；本线程只打印自身历史最小剩余栈。 */
     return;
 }
 

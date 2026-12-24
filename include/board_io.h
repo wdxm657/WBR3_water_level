@@ -4,10 +4,9 @@
 #include "tuya_cloud_types.h"
 
 /* WBR3 原理图中的 A_x 对应 RTL8720CF 的 PAx，不是模块焊盘编号。 */
-#define WATER_MOTOR_CON_PIN TUYA_GPIO_NUM_7
 #define WATER_UV_CON_PIN    TUYA_GPIO_NUM_11
 #define WATER_HALL_PIN      TUYA_GPIO_NUM_2
-#define WATER_RADAR_O_PIN   TUYA_GPIO_NUM_16
+#define WATER_RADAR_O_PIN   TUYA_GPIO_NUM_7
 #define WATER_K1_PIN        TUYA_GPIO_NUM_12
 
 /* 默认按高电平有效的驱动电路处理；若后级反相，改为 HIGH。 */
@@ -21,7 +20,7 @@
 /* 初始化板载 IO，电机和 UV 默认关闭；K1 由 app_key 模块配置。 */
 OPERATE_RET water_board_io_init(VOID_T);
 
-/* TRUE 开启、FALSE 关闭；返回 GPIO 写入结果。 */
+/* TRUE 开启、FALSE 关闭；水泵使用 74HC595 QG，UV 使用 MCU GPIO。 */
 OPERATE_RET water_board_motor_set(BOOL_T enable);
 OPERATE_RET water_board_uv_set(BOOL_T enable);
 /* 只读取 HALL，避免自动标定逻辑依赖雷达 O 是否初始化成功。 */
@@ -29,7 +28,12 @@ OPERATE_RET water_board_hall_get(BOOL_T *hall);
 /* 读取当前 IO 状态；输入读取失败时返回对应错误。 */
 OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor, BOOL_T *uv);
 
-/* 共用任务每 50 ms 采样 HALL 和雷达 O，首次读取和电平变化时打印日志。 */
+/* 默认由 APP 业务接管水泵；仅台架调试时可设为 1，恢复 UART0 直控。 */
+#ifndef WATER_MOTOR_UART_DIRECT_DEBUG
+#define WATER_MOTOR_UART_DIRECT_DEBUG 0
+#endif
+
+/* 共用任务每 50 ms 采样 HALL/雷达，并执行水泵状态机。 */
 OPERATE_RET water_board_input_start(VOID_T);
 
 #endif

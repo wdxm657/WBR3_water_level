@@ -394,7 +394,7 @@ class WaterLevelWindow(QWidget):
             ("满杯", "满杯标定 · C3", "FULL_C3"),
             ("满杯", "满杯标定 · C4", "FULL_C4"),
             ("IO", "HALL 霍尔", "HALL"), ("IO", "O 雷达", "RADAR"),
-            ("IO", "Motor_CON 水泵", "MOTOR"), ("IO", "UV_CON 紫外灯", "UV"),
+            ("IO", "水泵 · 74HC595 QG", "MOTOR"), ("IO", "UV_CON 紫外灯", "UV"),
             ("IO", "74HC595 LED", "LED"),
         ]
         # KV 状态只在独立弹窗显示；主窗口保留两张实时曲线和日志。
@@ -496,7 +496,7 @@ class WaterLevelWindow(QWidget):
         self.floating_monitor.set_value(key, text, color or "#d1d5db")
 
     def update_io_reply(self, line):
-        """显示 UART0 主动查询返回的 IO 当前值。"""
+        """显示 UART0 查询或水泵命令成功应答确认的 IO 状态。"""
         values = dict(re.findall(r"(HALL|RADAR|MOTOR|UV)=([01])", line))
         labels = {"HALL": "HALL", "RADAR": "RADAR", "MOTOR": "MOTOR", "UV": "UV"}
         for key, value in values.items():
