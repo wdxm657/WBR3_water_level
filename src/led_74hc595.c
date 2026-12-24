@@ -18,8 +18,8 @@
 #define LED_595_ALARM_R (1u << 1) /* QB */
 #define LED_595_ALARM_G (1u << 2) /* QC */
 #define LED_595_3MM_R   (1u << 3) /* QD */
-#define LED_595_B       (1u << 4) /* QE */
-#define LED_595_G       (1u << 5) /* QF */
+#define LED_595_G       (1u << 4) /* QF */
+#define LED_595_B       (1u << 5) /* QE */
 #define LED_595_MASK (LED_595_ALARM_R | LED_595_ALARM_G | LED_595_3MM_R | LED_595_B | LED_595_G)
 #define WATER_595_MOTOR_QG (1u << 6) /* QG */
 #define LED_595_TEST_ON_MS 500u
@@ -162,13 +162,23 @@ static VOID_T led_595_blink_task(VOID_T *arg)
 static VOID_T led_595_status_task(VOID_T *arg)
 {
     UINT8_T previous = 0xffu;
+    UINT_T last_active = 0xffu, last_mqtt = 2u;
     (void)arg;
     for (;;) {
         water_stack_monitor_poll("led595");
         BOOL_T blink_on = ((UINT32_T)tal_system_get_millisecond() / 500u) % 2u == 0u;
         GW_WORK_STAT_T active = get_gw_active();
-        BOOL_T paired = active == GW_ACTIVED;
-        UINT8_T lights = paired ? ((get_mqc_conn_stat() || blink_on) ? LED_595_G : 0u)
+        /* get_gw_active 返回注册状态，不能用 GW_STATUS_E 回调事件判定。 */
+        BOOL_T paired = active == ACTIVATED;
+        BOOL_T mqtt = get_mqc_conn_stat();
+        /* 仅在联网相关状态变化时打印，不随闪烁周期刷屏。 */
+        if (last_active != (UINT_T)active || last_mqtt != (UINT_T)mqtt) {
+            TAL_PR_NOTICE("NET_LED active=%u mqtt=%u target=%s", (UINT_T)active, (UINT_T)mqtt,
+                          paired ? (mqtt ? "green-solid" : "green-blink") : "blue-blink");
+            last_active = active;
+            last_mqtt = mqtt;
+        }
+        UINT8_T lights = paired ? ((mqtt || blink_on) ? LED_595_G : 0u)
                                 : (blink_on ? LED_595_B : 0u);
         BOOL_T removed;
         OPERATE_RET hall_rt = water_board_hall_get(&removed);

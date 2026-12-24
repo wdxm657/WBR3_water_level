@@ -174,7 +174,10 @@ STATIC VOID_T __soc_dev_dp_query_cb(IN CONST TY_DP_QUERY_S *dp_qry)
 STATIC VOID_T __soc_dev_obj_dp_cmd_cb(IN CONST TY_RECV_OBJ_DP_S *dp)
 {
 
-    TAL_PR_DEBUG("SOC Rev DP Obj Cmd dpid: %d CNT:%u", dp->dps->dpid, dp->dps_cnt);
+    /* cmd_tp 区分 LAN、MQTT 和蓝牙；能收到 DP 不等于 MQTT 在线。 */
+    if (dp == NULL || dp->dps_cnt == 0) return;
+    TAL_PR_DEBUG("SOC Rev DP Obj Cmd dpid:%d CNT:%u cmd_tp=%u mqtt=%u",
+                 dp->dps->dpid, dp->dps_cnt, (UINT_T)dp->cmd_tp, (UINT_T)get_mqc_conn_stat());
 
     /* 回调只转发；校验、状态更新和回报由 DP 模块负责。 */
     dp_obj_process(dp->dps, dp->dps_cnt);
