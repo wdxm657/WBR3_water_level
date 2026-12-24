@@ -42,6 +42,10 @@ enum { WATER_MODE_CONTINUOUS = 0, WATER_MODE_MOTION = 1 };
 
 /* DB 初始化后、注册 SDK 回调前调用，恢复用户设置并启动 DP 线程。 */
 OPERATE_RET dp_process_init(VOID_T);
+/* OTA 期间暂停应用 DP 发送，业务统计仍可保存。 */
+VOID_T dp_set_ota_active(BOOL_T active);
+BOOL_T dp_reports_paused(VOID_T);
+OPERATE_RET dp_send_intake_event(CONST TY_OBJ_DP_S *event);
 /* 对象 DP 下发复制后排入 DP 工作队列；回调不直接执行 SDK 上报。 */
 VOID_T dp_obj_process(CONST TY_OBJ_DP_S *dps, UINT_T count);
 /* 当前产品没有 Raw DP；复制有限预览后交由 DP 工作线程记录并拒绝。 */

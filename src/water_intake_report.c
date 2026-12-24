@@ -8,10 +8,10 @@
 #include "tal_time_service.h"
 #include "tuya_iot_com_api.h"
 #include "tuya_ws_db.h"
+#include "water_app_store.h"
 #include <stddef.h>
 #include <string.h>
 
-#define INTAKE_KEY "water_intake_v1"
 #define INTAKE_MAGIC 0x57494E31u
 #define INTAKE_CAPACITY 32u
 #define INTAKE_RETRY_MS 5000u
@@ -91,7 +91,7 @@ static VOID_T load_record(VOID_T)
     if (sg_loaded) return;
     BYTE_T *p = NULL;
     UINT_T len = 0;
-    OPERATE_RET rt = wd_common_read(INTAKE_KEY, &p, &len);
+    OPERATE_RET rt = wd_common_read(WATER_INTAKE_KV_KEY, &p, &len);
     const size_t legacy_len = offsetof(INTAKE_RECORD_T, daily);
     if (rt == OPRT_OK && p != NULL && (len == sizeof(sg_record) || len == legacy_len)) {
         memcpy(&sg_record, p, len);
@@ -122,7 +122,7 @@ static BOOL_T save_record(VOID_T)
 {
     if (!sg_dirty) return TRUE;
     sg_record.checksum = checksum(&sg_record, offsetof(INTAKE_RECORD_T, checksum));
-    OPERATE_RET rt = wd_common_write(INTAKE_KEY, (const BYTE_T *)&sg_record, sizeof(sg_record));
+    OPERATE_RET rt = water_app_store_write(WATER_INTAKE_KV_KEY, (const BYTE_T *)&sg_record, sizeof(sg_record));
     if (rt != OPRT_OK) {
         TAL_PR_ERR("INTAKE KV write failed rt=%d", rt);
         return FALSE;
@@ -192,16 +192,20 @@ VOID_T water_intake_report_sync(VOID_T)
     sg_today_dirty = sg_daily_dirty = sg_avg_dirty = sg_alarm_dirty = sg_filter_alarm_dirty = TRUE;
 }
 
-VOID_T water_intake_filter_replace(VOID_T)
+UINT32_T water_intake_filter_replace(VOID_T)
 {
     UINT32_T day, stamp;
     load_record();
     if (water_intake_clock(&day, &stamp)) advance_day(day);
     water_daily_replace(&sg_record.daily, sg_record.total_qml);
     update_filter_required();
-    sg_dirty = sg_daily_dirty = sg_filter_alarm_dirty = TRUE;
+    /* DP3 由换芯回报批次发送；日常寿命上报仍按原有时间规则。 */
+    sg_dirty = sg_filter_alarm_dirty = TRUE;
+    sg_daily_dirty = FALSE;
     (void)save_record();
     TAL_PR_NOTICE("DAILY filter replaced baseline_qml=%u history=%u", sg_record.total_qml, sg_record.daily.count);
+    UINT32_T days = sg_record.daily.count ? water_daily_days(&sg_record.daily, WATER_FILTER_CAP_QML) : 30u;
+    return days > 90u ? 90u : days;
 }
 
 static VOID_T publish_daily(UINT32_T day, UINT32_T stamp)
@@ -256,7 +260,7 @@ VOID_T water_intake_report_poll(VOID_T)
     if (!water_intake_clock(&day, &stamp)) {
         /* 首日手动更换即使尚未同步时间，也允许返回默认滤芯天数。 */
         if (sg_loaded && sg_daily_dirty && sg_record.daily.filter_reset && !sg_record.daily.count &&
-            get_mqc_conn_stat() && save_record() &&
+            !dp_reports_paused() && get_mqc_conn_stat() && save_record() &&
             dp_publish_daily_value(WATER_DP_FILTER_DAYS, 30) == OPRT_OK) sg_daily_dirty = FALSE;
         return;
     }
@@ -264,7 +268,7 @@ VOID_T water_intake_report_poll(VOID_T)
     advance_day(day);
     /* 首日的结算帧不积压给第二天；有平均值后等下一笔有效取样。 */
     if (!sg_record.daily.count) sg_level_done = __atomic_load_n(&sg_level_mailbox, __ATOMIC_ACQUIRE);
-    BOOL_T online = get_mqc_conn_stat();
+    BOOL_T online = !dp_reports_paused() && get_mqc_conn_stat();
     if (!online || !sg_online) sg_today_dirty = sg_daily_dirty = sg_avg_dirty = sg_filter_alarm_dirty = TRUE;
     if (online && !sg_online) sg_attempted = FALSE;
     sg_online = online;
@@ -274,10 +278,9 @@ VOID_T water_intake_report_poll(VOID_T)
     sg_last_try = now;
     if (!save_record() || !online || day != sg_record.day) return;
     if (sg_today_dirty) {
-        TY_OBJ_DP_S today = { .dpid = WATER_DP_TODAY_INTAKE, .type = PROP_VALUE };
-        today.value.dp_value = sg_record.total_qml / 4u;
-        OPERATE_RET rt = dev_report_dp_json_async_force(NULL, &today, 1);
-        TAL_PR_DEBUG("INTAKE DP101 submit day=%u ml=%d rt=%d", day, today.value.dp_value, rt);
+        INT_T today_ml = (INT_T)(sg_record.total_qml / 4u);
+        OPERATE_RET rt = dp_publish_daily_value(WATER_DP_TODAY_INTAKE, today_ml);
+        TAL_PR_DEBUG("INTAKE DP101 submit day=%u ml=%d rt=%d", day, today_ml, rt);
         if (rt == OPRT_OK) sg_today_dirty = FALSE;
     }
     publish_daily(day, stamp);
@@ -287,7 +290,7 @@ VOID_T water_intake_report_poll(VOID_T)
         TY_OBJ_DP_S event = { .dpid = WATER_DP_WATER_INTAKE, .type = PROP_VALUE, .time_stamp = e->stamp };
         event.value.dp_value = e->ml;
         /* 只在 DP 线程同步发送，一轮最多一笔；不用普通遥测缓存，也不启用 SDK 自动重传。 */
-        OPERATE_RET rt = dev_report_dp_stat_sync_extend(NULL, &event, 1, 2u, FALSE);
+        OPERATE_RET rt = dp_send_intake_event(&event);
         TAL_PR_NOTICE("INTAKE DP22 send day=%u stamp=%u ml=%u rt=%d", e->day, e->stamp, e->ml, rt);
         if (rt == OPRT_OK) {
             remove_event(i);

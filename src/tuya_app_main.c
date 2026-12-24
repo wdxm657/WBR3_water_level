@@ -41,6 +41,7 @@
 #include "led_74hc595.h"
 #include "mc1081.h"
 #include "water_stack_monitor.h"
+#include "water_app_store.h"
 
 /***********************************************************
 ************************macro define************************
@@ -212,6 +213,13 @@ STATIC VOID_T __soc_dev_raw_dp_cmd_cb(IN CONST TY_RECV_RAW_DP_S *dp)
 STATIC VOID_T __soc_dev_reset_inform_cb(GW_RESET_TYPE_E type)
 {
     TAL_PR_DEBUG("reset type %d", type);
+    if (type == GW_REMOTE_UNACTIVE || type == GW_LOCAL_UNACTIVE ||
+        type == GW_LOCAL_RESET_FACTORY || type == GW_REMOTE_RESET_FACTORY ||
+        type == GW_RESET_DATA_FACTORY) {
+        /* APP 解绑和 K1 解绑共用 SDK 回调；同步清理后让 SDK 正常重启。 */
+        OPERATE_RET rt = water_app_store_reset();
+        TAL_PR_NOTICE("APP unbind cleanup type=%d rt=%d", type, rt);
+    }
 
     return;
 }
@@ -411,10 +419,28 @@ VOID mf_user_enter_mf_callback(VOID)
  *
  * @return OPRT_OK on success. Others on error, please refer to "tuya_error_code.h".
  */
+/* 升级成功由 SDK 重启；只在失败后恢复当次运行的应用上报。 */
+STATIC OPERATE_RET water_ota_start_cb(VOID *data)
+{
+    (void)data;
+    dp_set_ota_active(TRUE);
+    return OPRT_OK;
+}
+
+STATIC OPERATE_RET water_ota_failed_cb(VOID *data)
+{
+    (void)data;
+    dp_set_ota_active(FALSE);
+    return OPRT_OK;
+}
+
 OPERATE_RET __soc_device_init(VOID_T)
 {
     OPERATE_RET rt = OPRT_OK;
 
+    TUYA_CALL_ERR_RETURN(ty_subscribe_event(EVENT_OTA_START_NOTIFY, "water_ota", water_ota_start_cb, SUBSCRIBE_TYPE_NORMAL));
+    TUYA_CALL_ERR_RETURN(ty_subscribe_event(EVENT_OTA_PROCESS_NOTIFY, "water_ota", water_ota_start_cb, SUBSCRIBE_TYPE_NORMAL));
+    TUYA_CALL_ERR_RETURN(ty_subscribe_event(EVENT_OTA_FAILED_NOTIFY, "water_ota", water_ota_failed_cb, SUBSCRIBE_TYPE_NORMAL));
     ty_subscribe_event(EVENT_LINK_UP, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     ty_subscribe_event(EVENT_LINK_DOWN, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
     ty_subscribe_event(EVENT_MQTT_CONNECTED, "quickstart", __soc_dev_net_status_cb, SUBSCRIBE_TYPE_NORMAL);
@@ -556,6 +582,8 @@ STATIC VOID_T user_main(VOID_T)
     TUYA_CALL_ERR_LOG(water_board_io_init());
 
     /* DB 已初始化，先恢复 DP 设置，再启动水泵控制及 SDK 回调。 */
+    TUYA_CALL_ERR_LOG(water_app_store_init());
+    if (rt != OPRT_OK) return;
     TUYA_CALL_ERR_LOG(dp_process_init());
     if (rt == OPRT_OK) {
         TUYA_CALL_ERR_LOG(water_board_input_start()); /* HALL/雷达、水泵及饮水结算状态机 */

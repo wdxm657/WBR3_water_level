@@ -1,12 +1,12 @@
 #include "water_level_calibration_store.h"
 #include "tuya_ws_db.h"
+#include "water_app_store.h"
 #include "tal_log.h"
 #include "water_level_algorithm.h"
 
 #include <stddef.h>
 #include <string.h>
 
-#define WATER_CAL_KV_KEY "water_level_cal_v1"
 #define WATER_CAL_KV_MAGIC 0x574C4341u /* "WLCA" */
 #define WATER_CAL_KV_VERSION 1u
 
@@ -74,7 +74,7 @@ bool water_level_calibration_store_save(void)
     record.magic = WATER_CAL_KV_MAGIC;
     record.version = WATER_CAL_KV_VERSION;
     record.checksum = record_checksum(&record);
-    OPERATE_RET rt = wd_common_write(WATER_CAL_KV_KEY, (const BYTE_T *)&record, sizeof(record));
+    OPERATE_RET rt = water_app_store_write(WATER_CAL_KV_KEY, (const BYTE_T *)&record, sizeof(record));
     if (rt != OPRT_OK) {
         TAL_PR_ERR("water calibration KV write failed rt=%d", rt);
         return false;
