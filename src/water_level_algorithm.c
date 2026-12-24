@@ -18,6 +18,15 @@ static uint32_t sg_report_sum;
 static unsigned sg_report_count;
 static unsigned sg_report_next;
 
+void water_level_reset_filters(void)
+{
+    sg_median_count = 0;
+    sg_average_count = 0;
+    sg_report_count = 0;
+    sg_report_sum = 0;
+    sg_report_next = 0;
+}
+
 bool water_level_request_calibration(WATER_LEVEL_CAL_POINT_E point)
 {
     int idle = -1;
@@ -56,11 +65,7 @@ bool water_level_set_calibration(const uint32_t empty_ff[WATER_LEVEL_CHANNEL_COU
         sg_empty[i] = (double)empty_ff[i] / 1000.0;
         sg_full[i] = (double)full_ff[i] / 1000.0;
     }
-    sg_median_count = 0;
-    sg_average_count = 0;
-    sg_report_count = 0;
-    sg_report_sum = 0;
-    sg_report_next = 0;
+    water_level_reset_filters();
     return true;
 }
 
@@ -77,11 +82,7 @@ bool water_level_apply_calibration(const uint32_t cap_ff[WATER_LEVEL_CHANNEL_COU
     if (span < 0.000999999) return false;
     double *target = point == WATER_LEVEL_CAL_EMPTY ? sg_empty : sg_full;
     for (unsigned i = 0; i < WATER_LEVEL_CHANNEL_COUNT; ++i) target[i] = candidate[i];
-    sg_median_count = 0;
-    sg_average_count = 0;
-    sg_report_count = 0;
-    sg_report_sum = 0;
-    sg_report_next = 0;
+    water_level_reset_filters();
     return true;
 }
 

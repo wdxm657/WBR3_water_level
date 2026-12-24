@@ -1,4 +1,6 @@
 #include "dp_process.h"
+#include "water_intake.h"
+#include "water_intake_report.h"
 #include "tuya_iot_com_api.h"
 #include "tal_log.h"
 #include "tal_mutex.h"
@@ -152,7 +154,7 @@ typedef struct {
     union { INT_T number; UINT_T index; BOOL_T boolean; } value;
 } DP_RX_ITEM_T;
 
-typedef enum { DP_MSG_REPORT, DP_MSG_OBJ, DP_MSG_RAW, DP_MSG_QUERY, DP_MSG_SYNC } DP_MSG_TYPE_E;
+typedef enum { DP_MSG_REPORT, DP_MSG_OBJ, DP_MSG_RAW, DP_MSG_QUERY, DP_MSG_SYNC, DP_MSG_INTAKE } DP_MSG_TYPE_E;
 typedef struct {
     DP_MSG_TYPE_E type;
     union {
@@ -160,6 +162,7 @@ typedef struct {
         struct { UINT_T count; DP_RX_ITEM_T items[DP_COUNT]; } obj;
         struct { UINT_T len; UINT8_T id; BOOL_T has_data; UINT8_T bytes[RAW_PREVIEW_MAX]; } raw;
         struct { UINT_T count; UINT8_T ids[DP_COUNT]; } query;
+        struct { UINT16_T qml; UINT32_T day, stamp; } intake;
     } data;
 } DP_MSG_T;
 
@@ -172,6 +175,17 @@ STATIC OPERATE_RET dp_enqueue(DP_MSG_T *msg)
 {
     if (sg_dp_queue == NULL) return OPRT_COM_ERROR;
     return tal_queue_post(sg_dp_queue, msg, 0);
+}
+
+/* 单笔结算入队；队列满时调用者保留结算基准并重试。 */
+OPERATE_RET water_intake_submit(UINT16_T qml, UINT32_T day, UINT32_T stamp)
+{
+    if (qml == 0 || qml > WATER_INTAKE_MAX_QML || day == 0 || stamp == 0) return OPRT_INVALID_PARM;
+    DP_MSG_T msg = { .type = DP_MSG_INTAKE };
+    msg.data.intake.qml = qml;
+    msg.data.intake.day = day;
+    msg.data.intake.stamp = stamp;
+    return dp_enqueue(&msg);
 }
 
 STATIC VOID_T trace_obj(CONST CHAR_T *direction, CONST CHAR_T *reason,
@@ -447,6 +461,8 @@ STATIC OPERATE_RET publish_state(CONST UINT8_T *ids, UINT_T count, BOOL_T is_que
         return rt;
     }
     for (i = 0; i < DP_COUNT; ++i) {
+        /* 饮水事件不能随快照重放；当日累计由日期感知的统计模块发送。 */
+        if (i == IDX_WATER_DP_WATER_INTAKE || i == IDX_WATER_DP_TODAY_INTAKE) continue;
         if ((sg_specs[i].role == DP_SETTING || sg_specs[i].role == DP_ACTION || sg_valid[i]) &&
             dp_requested(sg_specs[i].id, ids, count)) {
             dps[n++] = make_dp(i, sg_values[i]);
@@ -674,22 +690,29 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
                             msg.data.raw.len);
                 break;
             case DP_MSG_QUERY:
+                if (dp_requested(WATER_DP_TODAY_INTAKE, msg.data.query.ids, msg.data.query.count))
+                    water_intake_report_sync();
                 log_report_error(publish_state(msg.data.query.ids, msg.data.query.count, TRUE));
                 break;
             case DP_MSG_SYNC:
+                water_intake_report_sync();
                 log_report_error(publish_state(NULL, 0, FALSE));
+                break;
+            case DP_MSG_INTAKE:
+                water_intake_report_add(msg.data.intake.qml, msg.data.intake.day, msg.data.intake.stamp);
                 break;
             default:
                 TAL_PR_WARN("DP dispatcher unknown msg=%u", (UINT_T)msg.type);
                 break;
             }
         }
+        water_intake_report_poll();
         water_stack_monitor_poll("dp_dispatch");
         UINT32_T now = (UINT32_T)tal_system_get_millisecond();
         if (heap_log_ms == 0 || now - heap_log_ms >= 5000u) {
             heap_log_ms = now;
             /* RTOS 当前可用 heap；线程栈已分配部分不计入可用 heap。 */
-            TAL_PR_NOTICE("HEAP_FREE bytes=%d", tal_system_get_free_heap_size());
+            // TAL_PR_NOTICE("HEAP_FREE bytes=%d", tal_system_get_free_heap_size());
         }
     }
 }

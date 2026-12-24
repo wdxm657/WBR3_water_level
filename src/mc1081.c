@@ -5,6 +5,8 @@
 #include "dp_process.h"
 #include "mqc_app.h"
 #include "water_level_algorithm.h"
+#include "water_intake.h"
+#include "water_intake_report.h"
 #include "water_level_calibration.h"
 #include "water_level_calibration_store.h"
 #include "board_io.h"
@@ -319,6 +321,11 @@ static VOID_T mc1081_task(VOID_T *arg)
     BOOL_T hall_removed = FALSE;
     BOOL_T tank_place_pending = FALSE;
     UINT32_T tank_placed_ms = 0;
+    WATER_INTAKE_BASELINE_T intake_base = {0};
+    UINT32_T intake_epoch = 0, consumed_ticket = 0, tank_epoch = 0;
+    UINT32_T pending_day = 0, pending_stamp = 0;
+    UINT16_T pending_qml = 0;
+    BOOL_T sampling = FALSE;
     (void)arg;
     /* TuyaOS DB 已在 app 主流程中初始化；先恢复 KV，再开始计算/打印水位。 */
     if (water_level_calibration_store_load()) {
@@ -327,6 +334,48 @@ static VOID_T mc1081_task(VOID_T *arg)
     }
     for (;;) {
         water_stack_monitor_poll("mc1081");
+        /* 已有效结算的事件不因后续取桶或关机取消；队列满则在本线程保留并重试。 */
+        if (pending_qml && water_intake_submit(pending_qml, pending_day, pending_stamp) == OPRT_OK)
+            pending_qml = 0;
+        UINT32_T epoch = water_board_intake_epoch();
+        if (epoch != intake_epoch) {
+            intake_epoch = epoch;
+            intake_base.valid = false;
+        }
+        UINT32_T observed_tank_epoch = water_board_tank_epoch();
+        if (observed_tank_epoch != tank_epoch) {
+            tank_epoch = observed_tank_epoch;
+            water_level_reset_filters();
+            intake_base.valid = false;
+            tank_place_pending = FALSE;
+        }
+        BOOL_T removed = TRUE;
+        OPERATE_RET hall_rt = water_board_hall_get(&removed);
+        if (hall_rt != OPRT_OK || removed) {
+            if (sampling) {
+                TAL_PR_NOTICE("MC1081 sampling suspended HALL=%s", hall_rt == OPRT_OK ? "removed" : "unknown");
+                water_level_reset_filters();
+            }
+            sampling = FALSE;
+            intake_base.valid = false;
+            tank_place_pending = FALSE;
+            report_attempted = FALSE;
+            if (hall_rt == OPRT_OK) {
+                hall_state_known = TRUE;
+                hall_removed = TRUE;
+            }
+            tal_system_sleep(WATER_MC1081_PERIOD_MS);
+            continue;
+        }
+        if (!sampling) TAL_PR_NOTICE("MC1081 sampling resumed: tank present");
+        sampling = TRUE;
+        if (hall_state_known && hall_removed) {
+            tank_placed_ms = (UINT32_T)tal_system_get_millisecond();
+            tank_place_pending = TRUE;
+            TAL_PR_NOTICE("HALL tank placed; full calibration check in %u ms", WATER_TANK_SETTLE_MS);
+        }
+        hall_state_known = TRUE;
+        hall_removed = FALSE;
         /* 正常启动只配置一次；初始化失败或通信/超时异常才重试。 */
         if (!sg_ready) {
             OPERATE_RET rt = water_mc1081_init();
@@ -346,8 +395,23 @@ static VOID_T mc1081_task(VOID_T *arg)
         WATER_MC1081_SAMPLE_T sample;
         char temp_text[32];
         char cap_text[WATER_MC1081_CHANNEL_COUNT][32];
+        if (water_board_hall_get(&removed) != OPRT_OK || removed) continue;
         OPERATE_RET temp_rt = water_mc1081_read_temperature(&temperature_mc, &temperature_raw);
+        /* 在启动电容转换前锁定票据，避免拿到期前采集的帧结算。 */
+        UINT32_T ticket = water_board_intake_ticket();
+        if (water_board_hall_get(&removed) != OPRT_OK || removed) continue;
         OPERATE_RET rt = water_mc1081_read(&sample);
+        hall_rt = water_board_hall_get(&removed);
+        if (hall_rt != OPRT_OK || removed || tank_epoch != water_board_tank_epoch()) {
+            /* 转换中取桶/读失败：整帧丢弃，不计算、标定或上报。 */
+            if (hall_rt == OPRT_OK && removed) hall_removed = TRUE;
+            water_level_reset_filters();
+            intake_base.valid = false;
+            tank_place_pending = FALSE;
+            report_attempted = FALSE;
+            tal_system_sleep(WATER_MC1081_PERIOD_MS);
+            continue;
+        }
 
         if (temp_rt == OPRT_OK) {
             unsigned magnitude = (unsigned)(temperature_mc < 0 ? -temperature_mc : temperature_mc);
@@ -396,6 +460,7 @@ static VOID_T mc1081_task(VOID_T *arg)
                 WATER_LEVEL_CAL_POINT_E point = (WATER_LEVEL_CAL_POINT_E)calibration_request;
                 const char *name = point == WATER_LEVEL_CAL_EMPTY ? "EMPTY" : "FULL";
                 if (water_level_apply_calibration(caps_ff, point)) {
+                    intake_base.valid = false;
                     runtime_calibrated = TRUE;
                     BOOL_T saved = water_level_calibration_store_save();
                     calibration_source = saved ? "kv" : "runtime";
@@ -412,47 +477,45 @@ static VOID_T mc1081_task(VOID_T *arg)
             ++level_sequence;
             snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
 
-            /* 只对实际观察到的“拿走→安放”转换计时；启动时已安放不触发标定。 */
-            BOOL_T hall_removed_now;
-            OPERATE_RET hall_rt = water_board_hall_get(&hall_removed_now);
-            if (hall_rt == OPRT_OK) {
-                if (!hall_state_known) {
-                    hall_state_known = TRUE;
-                    hall_removed = hall_removed_now;
-                } else if (hall_removed_now && !hall_removed) {
-                    /* 水箱再次被拿走，取消尚未完成的安放判定。 */
-                    hall_removed = TRUE;
-                    tank_place_pending = FALSE;
-                    TAL_PR_NOTICE("HALL tank removed; cancel pending full calibration");
-                } else if (!hall_removed_now && hall_removed) {
-                    hall_removed = FALSE;
-                    tank_placed_ms = now_ms;
-                    tank_place_pending = TRUE;
-                    TAL_PR_NOTICE("HALL tank placed; full calibration check in %u ms",
-                                  (unsigned)WATER_TANK_SETTLE_MS);
+            if (tank_place_pending && now_ms - tank_placed_ms >= WATER_TANK_SETTLE_MS) {
+                /* 使用本帧算法结果，而非 DP10 的 30 帧上报均值。 */
+                tank_place_pending = FALSE;
+                if (level > 9500u && water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
+                    intake_base.valid = false;
+                    runtime_calibrated = TRUE;
+                    BOOL_T saved = water_level_calibration_store_save();
+                    calibration_source = saved ? "kv" : "runtime";
+                    TAL_PR_NOTICE("HALL auto full calibration applied level=%u.%02u persist=%s",
+                                  level / 100u, level % 100u, saved ? "kv" : "failed");
+                    /* 新标定后的首个基准必须使用新标定下的有效值。 */
+                    level = water_level_update(caps_ff);
+                    snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
+                } else {
+                    TAL_PR_NOTICE("HALL auto full calibration unchanged level=%u.%02u",
+                                  level / 100u, level % 100u);
                 }
-
-                if (tank_place_pending && !hall_removed_now &&
-                    now_ms - tank_placed_ms >= WATER_TANK_SETTLE_MS) {
-                    /* level 是本帧算法结果（百分之一百分点），不是 DP10 的 30 帧均值。 */
-                    tank_place_pending = FALSE;
-                    if (level > 9500u) {
-                        if (water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
-                            runtime_calibrated = TRUE;
-                            BOOL_T saved = water_level_calibration_store_save();
-                            calibration_source = saved ? "kv" : "runtime";
-                            TAL_PR_NOTICE("HALL auto full calibration applied level=%u.%02u persist=%s",
-                                          level / 100u, level % 100u, saved ? "kv" : "failed");
-                        } else {
-                            TAL_PR_WARN("HALL auto full calibration rejected: invalid span");
-                        }
-                    } else {
-                        TAL_PR_NOTICE("HALL auto full calibration skipped level=%u.%02u (threshold >95.00)",
-                                      level / 100u, level % 100u);
-                    }
+            }
+            unsigned kind = ticket & WATER_INTAKE_KIND_MASK;
+            UINT32_T day, stamp;
+            BOOL_T clock_ok = water_intake_clock(&day, &stamp);
+            if (!clock_ok) intake_base.valid = false;
+            if (kind != WATER_INTAKE_IDLE && ticket != consumed_ticket && !pending_qml &&
+                epoch == water_board_intake_epoch() && ticket == water_board_intake_ticket() &&
+                water_board_intake_allowed() && clock_ok) {
+                BOOL_T was_valid = intake_base.valid;
+                UINT16_T before = intake_base.level;
+                UINT16_T qml = water_intake_eval(&intake_base, kind, (uint16_t)level);
+                TAL_PR_DEBUG("INTAKE sample ticket=%u kind=%u valid_before=%u prev=%u level=%u base=%u qml=%u",
+                             ticket, kind, (unsigned)was_valid, (unsigned)before, level,
+                             (unsigned)intake_base.level, (unsigned)qml);
+                if (qml && water_intake_submit(qml, day, stamp) != OPRT_OK) {
+                    pending_qml = qml;
+                    pending_day = day;
+                    pending_stamp = stamp;
+                    TAL_PR_WARN("INTAKE DP queue busy; retain settlement in MC1081 task");
                 }
-            } else {
-                TAL_PR_WARN("HALL read failed during tank calibration check: %d", hall_rt);
+                consumed_ticket = ticket;
+                water_board_intake_ack(ticket);
             }
             if (mqtt_ready && mqtt_ready_timing &&
                 now_ms - mqtt_ready_since_ms >= WATER_LEVEL_DP_READY_DELAY_MS &&

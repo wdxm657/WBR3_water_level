@@ -1,4 +1,5 @@
 #include "board_io.h"
+#include "water_intake.h"
 #include "led_74hc595.h"
 #include "dp_process.h"
 #include "tal_log.h"
@@ -201,23 +202,83 @@ static VOID_T water_pump_poll(WATER_PUMP_STATE_T *state, const BOARD_INPUT_STATE
 }
 #endif
 
+/* 只在 IO 线程写票据/世代，只在采样线程写确认。 */
+static UINT32_T sg_intake_ticket, sg_intake_epoch, sg_intake_ack, sg_tank_epoch;
+
+UINT32_T water_board_tank_epoch(VOID_T)
+{
+    return __atomic_load_n(&sg_tank_epoch, __ATOMIC_ACQUIRE);
+}
+
+UINT32_T water_board_intake_epoch(VOID_T)
+{
+    return __atomic_load_n(&sg_intake_epoch, __ATOMIC_ACQUIRE);
+}
+
+UINT32_T water_board_intake_ticket(VOID_T)
+{
+    return __atomic_load_n(&sg_intake_ticket, __ATOMIC_ACQUIRE);
+}
+
+VOID_T water_board_intake_ack(UINT32_T ticket)
+{
+    __atomic_store_n(&sg_intake_ack, ticket, __ATOMIC_RELEASE);
+}
+
+/* 消费票据前再检查 IO 和 APP 开关，避免使用上一轮轮询的已失效状态。 */
+BOOL_T water_board_intake_allowed(VOID_T)
+{
+    BOOL_T removed, power;
+    INT_T mode;
+    TUYA_GPIO_LEVEL_E radar;
+    return sg_radar_ready && water_board_hall_get(&removed) == OPRT_OK && !removed &&
+           tkl_gpio_read(WATER_RADAR_O_PIN, &radar) == OPRT_OK && radar == TUYA_GPIO_LEVEL_LOW &&
+           dp_get_pump_settings(&power, &mode) == OPRT_OK && power;
+}
+
+static VOID_T board_intake_poll(WATER_INTAKE_GATE_T *gate, const BOARD_INPUT_STATE_T *hall,
+                               const BOARD_INPUT_STATE_T *radar)
+{
+    BOOL_T power = FALSE;
+    INT_T mode;
+    BOOL_T enabled = hall->have_level && hall->last_level == TUYA_GPIO_LEVEL_LOW &&
+                     radar->have_level && dp_get_pump_settings(&power, &mode) == OPRT_OK && power;
+    BOOL_T invalidate = gate->enabled && !enabled;
+    UINT32_T prev = gate->ticket;
+    water_intake_gate_step(gate, enabled, radar->last_level == TUYA_GPIO_LEVEL_HIGH,
+                           (UINT32_T)tal_system_get_millisecond(),
+                           __atomic_load_n(&sg_intake_ack, __ATOMIC_ACQUIRE));
+    if (prev != gate->ticket) __atomic_store_n(&sg_intake_ticket, gate->ticket, __ATOMIC_RELEASE);
+    if (invalidate) (void)__atomic_add_fetch(&sg_intake_epoch, 1u, __ATOMIC_RELEASE);
+    if (prev != gate->ticket && (gate->ticket & WATER_INTAKE_KIND_MASK)) {
+        TAL_PR_DEBUG("INTAKE ready kind=%u ticket=%u", gate->ticket & WATER_INTAKE_KIND_MASK, gate->ticket);
+    }
+}
+
 static VOID_T board_input_task(VOID_T *arg)
 {
     BOARD_INPUT_STATE_T hall = {0};
     BOARD_INPUT_STATE_T radar = {0};
+    WATER_INTAKE_GATE_T intake = {0};
 #if !WATER_MOTOR_UART_DIRECT_DEBUG
     WATER_PUMP_STATE_T pump = {0};
 #endif
+    BOOL_T was_present = FALSE;
     (void)arg;
 
     for (;;) {
         water_stack_monitor_poll("input_task");
         /* 共用轮询周期；某一路初始化失败时仍检测另一路。 */
         if (sg_hall_ready) board_input_poll(WATER_HALL_PIN, "HALL", &hall);
+        /* 记录采样线程可能在 I2C 转换期间错过的取桶或输入失效。 */
+        BOOL_T present = hall.have_level && hall.last_level == TUYA_GPIO_LEVEL_LOW;
+        if (was_present && !present) (void)__atomic_add_fetch(&sg_tank_epoch, 1u, __ATOMIC_RELEASE);
+        was_present = present;
         if (sg_radar_ready) board_input_poll(WATER_RADAR_O_PIN, "Radar O", &radar);
 #if !WATER_MOTOR_UART_DIRECT_DEBUG
         water_pump_poll(&pump, &radar);
 #endif
+        board_intake_poll(&intake, &hall, &radar);
         tal_system_sleep(WATER_INPUT_POLL_MS);
     }
 }

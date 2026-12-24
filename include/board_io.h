@@ -33,6 +33,13 @@ OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor
 #define WATER_MOTOR_UART_DIRECT_DEBUG 0
 #endif
 
+/* 结算票据由 IO 任务发布，采样任务确认；失效世代变化时丢弃旧基准。 */
+UINT32_T water_board_tank_epoch(VOID_T);
+UINT32_T water_board_intake_epoch(VOID_T);
+UINT32_T water_board_intake_ticket(VOID_T);
+VOID_T water_board_intake_ack(UINT32_T ticket);
+BOOL_T water_board_intake_allowed(VOID_T);
+
 /* 共用任务每 50 ms 采样 HALL/雷达，并执行水泵状态机。 */
 OPERATE_RET water_board_input_start(VOID_T);
 

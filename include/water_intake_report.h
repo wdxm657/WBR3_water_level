@@ -1,0 +1,11 @@
+#ifndef WATER_INTAKE_REPORT_H
+#define WATER_INTAKE_REPORT_H
+#include "tuya_cloud_types.h"
+
+/* 采样线程只获取时间和入队，DP 线程独占统计 KV 和网络上报。 */
+BOOL_T water_intake_clock(UINT32_T *day, UINT32_T *stamp);
+OPERATE_RET water_intake_submit(UINT16_T qml, UINT32_T day, UINT32_T stamp);
+VOID_T water_intake_report_add(UINT16_T qml, UINT32_T day, UINT32_T stamp);
+VOID_T water_intake_report_poll(VOID_T);
+VOID_T water_intake_report_sync(VOID_T);
+#endif
