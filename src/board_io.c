@@ -1,6 +1,8 @@
 #include "board_io.h"
 #include "water_intake.h"
 #include "water_daily.h"
+#include "water_output_policy.h"
+#include "tal_time_service.h"
 #include "led_74hc595.h"
 #include "dp_process.h"
 #include "tal_log.h"
@@ -196,11 +198,21 @@ static BOOL_T water_pump_target(WATER_PUMP_STATE_T *state, BOOL_T power, INT_T m
 
 static VOID_T water_pump_poll(WATER_PUMP_STATE_T *state, const BOARD_INPUT_STATE_T *radar)
 {
-    BOOL_T power = FALSE;
-    INT_T mode = WATER_MODE_CONTINUOUS;
-    if (dp_get_pump_settings(&power, &mode) != OPRT_OK) power = FALSE;
+    INT_T configured = WATER_MODE_CONTINUOUS, dnd = 0, start = 0, end = 0;
+    BOOL_T ready = dp_get_pump_config(&configured, &dnd, &start, &end) == OPRT_OK;
+    BOOL_T temporary = FALSE;
+    POSIX_TM_S local;
+    if (ready && dnd && tal_time_check_time_sync() == OPRT_OK &&
+        tal_time_check_time_zone_sync() == OPRT_OK &&
+        tal_time_get_local_time_custom(0, &local) == OPRT_OK) {
+        temporary = water_dnd_in_window((unsigned)(local.tm_hour * 60 + local.tm_min),
+                                        (unsigned)start, (unsigned)end);
+    }
+    /* 按键和 APP 修改的是 configured。勿扰不会写 DP2，也不保存旧模式用于恢复。 */
+    INT_T effective = water_effective_motion(configured == WATER_MODE_MOTION, temporary)
+                      ? WATER_MODE_MOTION : WATER_MODE_CONTINUOUS;
     UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
-    BOOL_T target = water_pump_target(state, power, mode, radar->have_level,
+    BOOL_T target = water_pump_target(state, ready, effective, radar->have_level,
                                      radar->last_level == TUYA_GPIO_LEVEL_HIGH, now_ms);
     BOOL_T running;
     if (water_595_motor_get(&running) == OPRT_OK && running == target) {
@@ -239,24 +251,19 @@ VOID_T water_board_intake_ack(UINT32_T ticket)
     __atomic_store_n(&sg_intake_ack, ticket, __ATOMIC_RELEASE);
 }
 
-/* 消费票据前再检查 IO 和 APP 开关，避免使用上一轮轮询的已失效状态。 */
+/* 消费票据前再次检查 IO，避免使用上一轮轮询的已失效状态。 */
 BOOL_T water_board_intake_allowed(VOID_T)
 {
-    BOOL_T removed, power;
-    INT_T mode;
+    BOOL_T removed;
     TUYA_GPIO_LEVEL_E radar;
     return sg_radar_ready && water_board_hall_get(&removed) == OPRT_OK && !removed &&
-           tkl_gpio_read(WATER_RADAR_O_PIN, &radar) == OPRT_OK && radar == TUYA_GPIO_LEVEL_LOW &&
-           dp_get_pump_settings(&power, &mode) == OPRT_OK && power;
+           tkl_gpio_read(WATER_RADAR_O_PIN, &radar) == OPRT_OK && radar == TUYA_GPIO_LEVEL_LOW;
 }
 
 static VOID_T board_intake_poll(WATER_INTAKE_GATE_T *gate, const BOARD_INPUT_STATE_T *hall,
                                const BOARD_INPUT_STATE_T *radar)
 {
-    BOOL_T power = FALSE;
-    INT_T mode;
-    BOOL_T enabled = hall->have_level && hall->last_level == TUYA_GPIO_LEVEL_LOW &&
-                     radar->have_level && dp_get_pump_settings(&power, &mode) == OPRT_OK && power;
+    BOOL_T enabled = hall->have_level && hall->last_level == TUYA_GPIO_LEVEL_LOW && radar->have_level;
     BOOL_T invalidate = gate->enabled && !enabled;
     UINT32_T prev = gate->ticket;
     water_intake_gate_step(gate, enabled, radar->last_level == TUYA_GPIO_LEVEL_HIGH,
@@ -277,15 +284,13 @@ VOID_T water_board_uv_cycle(UINT32_T duration_ms)
                      __ATOMIC_RELEASE);
 }
 
-/* 延时由现有 IO 任务处理，不在采样任务 sleep；取桶或关机取消自动周期。 */
+/* 延时由现有 IO 任务处理，不在采样任务 sleep；取桶取消自动周期。 */
 static VOID_T board_uv_poll(BOOL_T present)
 {
     static UINT32_T seen, started, duration, manual_seen;
     static BOOL_T stopping;
     UINT32_T req = __atomic_load_n(&sg_uv_request, __ATOMIC_ACQUIRE);
     UINT32_T now = (UINT32_T)tal_system_get_millisecond();
-    BOOL_T power = FALSE;
-    INT_T mode;
     UINT32_T manual = __atomic_load_n(&sg_uv_manual_seq, __ATOMIC_ACQUIRE);
     if (manual != manual_seen) {
         manual_seen = manual;
@@ -293,9 +298,9 @@ static VOID_T board_uv_poll(BOOL_T present)
         duration = 0;
         stopping = FALSE;
     }
-    if (!present || dp_get_pump_settings(&power, &mode) != OPRT_OK || !power) {
-        /* 手动串口仍可在 APP 关机但桶在位时测灯，不允许取桶亮灯。 */
-        if (duration || !present) stopping = TRUE;
+    if (!present) {
+        /* 水仓不在位时，即使是串口调试也不能开灯。 */
+        stopping = TRUE;
         duration = 0;
         seen = req;
     } else if (req != seen) {

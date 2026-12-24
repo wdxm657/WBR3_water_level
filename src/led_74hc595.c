@@ -1,5 +1,9 @@
 #include "led_74hc595.h"
 #include "board_io.h"
+#include "dp_process.h"
+#include "water_intake_report.h"
+#include "tuya_devos_utils.h"
+#include "mqc_app.h"
 #include "tal_log.h"
 #include "tal_mutex.h"
 #include "tal_system.h"
@@ -98,8 +102,8 @@ OPERATE_RET water_595_motor_get(BOOL_T *enable)
     return OPRT_OK;
 }
 
-#if WATER_LED_595_BLINK_ENABLE
 static THREAD_HANDLE sg_led_thread;
+#if WATER_LED_595_BLINK_ENABLE
 
 /* 每次只点亮一路 LED，结束后熄灭 LED，始终保留水泵状态。 */
 static VOID_T led_595_test_one(UINT8_T mask, const CHAR_T *name)
@@ -154,21 +158,48 @@ static VOID_T led_595_blink_task(VOID_T *arg)
         led_595_test_g();
     }
 }
+#else
+static VOID_T led_595_status_task(VOID_T *arg)
+{
+    UINT8_T previous = 0xffu;
+    (void)arg;
+    for (;;) {
+        water_stack_monitor_poll("led595");
+        BOOL_T blink_on = ((UINT32_T)tal_system_get_millisecond() / 500u) % 2u == 0u;
+        GW_WORK_STAT_T active = get_gw_active();
+        BOOL_T paired = active == GW_ACTIVED;
+        UINT8_T lights = paired ? ((get_mqc_conn_stat() || blink_on) ? LED_595_G : 0u)
+                                : (blink_on ? LED_595_B : 0u);
+        BOOL_T removed;
+        OPERATE_RET hall_rt = water_board_hall_get(&removed);
+        /* 告警灯优先级：水仓未安放 > 见底 > 换芯；HALL 未知时不误判在位。 */
+        if (hall_rt == OPRT_OK && removed) {
+            if (blink_on) lights |= LED_595_ALARM_R;
+        } else if (hall_rt == OPRT_OK && dp_low_water()) {
+            lights |= LED_595_ALARM_R;
+        } else if (blink_on && water_intake_filter_required()) {
+            lights |= LED_595_ALARM_G;
+        }
+        /* 使用掩码更新 LED，仍保留水泵 QG 的输出值。 */
+        if (lights != previous && water_595_update(LED_595_MASK, lights) == OPRT_OK) previous = lights;
+        tal_system_sleep(100);
+    }
+}
 #endif
 
 OPERATE_RET water_led_595_start(VOID_T)
 {
     OPERATE_RET rt;
     TUYA_CALL_ERR_RETURN(water_595_init());
-#if WATER_LED_595_BLINK_ENABLE
     THREAD_CFG_T cfg = {
         .thrdname = "led595",
         .priority = THREAD_PRIO_1,
         .stackDepth = 2048,
     };
     if (sg_led_thread != NULL) return OPRT_OK;
+#if WATER_LED_595_BLINK_ENABLE
     return tal_thread_create_and_start(&sg_led_thread, NULL, NULL, led_595_blink_task, NULL, &cfg);
 #else
-    return OPRT_OK;
+    return tal_thread_create_and_start(&sg_led_thread, NULL, NULL, led_595_status_task, NULL, &cfg);
 #endif
 }

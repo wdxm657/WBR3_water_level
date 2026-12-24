@@ -19,12 +19,13 @@
 #include "tuya_iot_base_api.h"
 #endif
 #include "app_key.h"
+#include "dp_process.h"
 #include "water_stack_monitor.h"
 
 /***********************************************************
 ************************macro define************************
 ***********************************************************/
-#define LONE_PRESS_TIME 3000 // long press time, uint: ms
+#define LONG_PRESS_MS 5000u /* 长按 5 秒解绑，不执行应用层恢复出厂。 */
 
 /***********************************************************
 ***********************typedef define***********************
@@ -54,60 +55,43 @@ STATIC TUYA_GPIO_NUM_E sg_key_pin_id=0;
  */
 STATIC VOID_T app_key_task(VOID_T *args)
 {
-    OPERATE_RET op_ret = OPRT_OK;
-    TUYA_GPIO_LEVEL_E read_level = TUYA_GPIO_LEVEL_HIGH;
-    UINT32_T time_start = 0, timer_end = 0;
-
+    BOOL_T stable_pressed = FALSE, last_raw = FALSE, long_fired = FALSE;
+    UINT32_T raw_since = 0, pressed_since = 0;
+    (void)args;
     for (;;) {
         water_stack_monitor_poll("key_task");
-        tkl_gpio_read(sg_key_pin_id, &read_level);
-        if (TUYA_GPIO_LEVEL_LOW == read_level) {
-            tal_system_sleep(3);
-            tkl_gpio_read(sg_key_pin_id, &read_level);
-            if (TUYA_GPIO_LEVEL_LOW != read_level) {
-                continue; // jitter
+        TUYA_GPIO_LEVEL_E level;
+        if (tkl_gpio_read(sg_key_pin_id, &level) == OPRT_OK) {
+            BOOL_T raw = level == TUYA_GPIO_LEVEL_LOW;
+            UINT32_T now = (UINT32_T)tal_system_get_millisecond();
+            if (raw != last_raw) {
+                last_raw = raw;
+                raw_since = now;
             }
-
-            time_start = tal_system_get_millisecond();
-            while (TUYA_GPIO_LEVEL_LOW == read_level) {
-                tal_system_sleep(30);
-                water_stack_monitor_poll("key_task");
-                tkl_gpio_read(sg_key_pin_id, &read_level);
-                timer_end = tal_system_get_millisecond();
-
-                if (timer_end - time_start >= LONE_PRESS_TIME) {
-                    TAL_PR_DEBUG("long press, remove device");
-                    /* long press, remove device */
-                    #ifdef ENABLE_WIFI_SERVICE                    
-                    op_ret = tuya_iot_wf_gw_unactive();
-                    #else
-                    op_ret = tuya_iot_gw_unactive();
-                    #endif                
-                    if (op_ret != OPRT_OK) {
-                        TAL_PR_ERR("long press tuya_iot_wf_gw_unactive error, %d", op_ret);
-                    }
-                    break;
+            /* 按下与松开均消抖；长按只触发一次，不再补发短按。 */
+            if (raw != stable_pressed && now - raw_since >= 30u) {
+                stable_pressed = raw;
+                if (raw) {
+                    pressed_since = raw_since;
+                    long_fired = FALSE;
+                } else if (!long_fired) {
+                    OPERATE_RET rt = dp_toggle_work_mode();
+                    if (rt != OPRT_OK) TAL_PR_WARN("K1 mode enqueue failed rt=%d", rt);
                 }
             }
-
-            if (timer_end - time_start >= LONE_PRESS_TIME) {
-                /* 长按解绑后等待松手，避免同一次按住反复触发解绑。 */
-                while (TUYA_GPIO_LEVEL_LOW == read_level) {
-                    tal_system_sleep(30);
-                    tkl_gpio_read(sg_key_pin_id, &read_level);
-                }
-            } else if (timer_end - time_start > 50) {
-                /* 短按只记录本地事件，不控制设备开关，也不上报 DP。 */
-                TAL_PR_DEBUG("normal press");
-            } else {
-                TAL_PR_DEBUG("time too short");
+            if (stable_pressed && raw && !long_fired && now - pressed_since >= LONG_PRESS_MS) {
+                long_fired = TRUE;
+                TAL_PR_NOTICE("K1 long press: unbind");
+#ifdef ENABLE_WIFI_SERVICE
+                OPERATE_RET rt = tuya_iot_wf_gw_unactive();
+#else
+                OPERATE_RET rt = tuya_iot_gw_unactive();
+#endif
+                if (rt != OPRT_OK) TAL_PR_ERR("K1 unbind failed rt=%d", rt);
             }
         }
-
-        tal_system_sleep(100);
+        tal_system_sleep(15);
     }
-
-    return;
 }
 
 /**

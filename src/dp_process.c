@@ -1,4 +1,5 @@
 #include "dp_process.h"
+#include "mqc_app.h"
 #include "water_intake.h"
 #include "water_intake_report.h"
 #include "tuya_iot_com_api.h"
@@ -154,7 +155,7 @@ typedef struct {
     union { INT_T number; UINT_T index; BOOL_T boolean; } value;
 } DP_RX_ITEM_T;
 
-typedef enum { DP_MSG_REPORT, DP_MSG_OBJ, DP_MSG_RAW, DP_MSG_QUERY, DP_MSG_SYNC, DP_MSG_INTAKE } DP_MSG_TYPE_E;
+typedef enum { DP_MSG_REPORT, DP_MSG_OBJ, DP_MSG_RAW, DP_MSG_QUERY, DP_MSG_SYNC, DP_MSG_INTAKE, DP_MSG_TOGGLE_MODE } DP_MSG_TYPE_E;
 typedef struct {
     DP_MSG_TYPE_E type;
     union {
@@ -262,6 +263,8 @@ OPERATE_RET dp_process_init(VOID_T)
     OPERATE_RET rt = tal_mutex_create_init(&sg_lock);
     if (rt != OPRT_OK) return rt;
     settings_load();
+    /* 覆盖历史固件保存的关机状态，DP1 仅保留兼容。 */
+    sg_values[IDX_WATER_DP_SWITCH] = TRUE;
     rt = tal_queue_create_init(&sg_dp_queue, sizeof(DP_MSG_T), DP_QUEUE_DEPTH);
     if (rt == OPRT_OK) {
         rt = tal_thread_create_and_start(&sg_dp_thread, NULL, NULL,
@@ -366,7 +369,10 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
             TAL_PR_WARN("rejected water DP: %u, type: %u", (UINT_T)dp.dpid, (UINT_T)dp.type);
             continue;
         }
-        if (idx == IDX_WATER_DP_FILTER_REPLACE) {
+        if (idx == IDX_WATER_DP_SWITCH) {
+            /* 忽略旧客户端的关机命令，仍回报开机。 */
+            sg_values[idx] = TRUE;
+        } else if (idx == IDX_WATER_DP_FILTER_REPLACE) {
             /* DP110 是瞬时触发按钮，true 更换滤芯，按钮回报 false。 */
             report_filter_status |= value != 0;
             sg_values[idx] = FALSE;
@@ -517,10 +523,42 @@ OPERATE_RET dp_get_pump_settings(BOOL_T *power, INT_T *mode)
     if (sg_lock == NULL) return OPRT_RESOURCE_NOT_READY;
     OPERATE_RET rt = tal_mutex_lock(sg_lock);
     if (rt != OPRT_OK) return rt;
-    *power = sg_values[IDX_WATER_DP_SWITCH] != 0;
+    *power = TRUE;
     *mode = sg_values[IDX_WATER_DP_WORK_MODE];
     tal_mutex_unlock(sg_lock);
     return OPRT_OK;
+}
+
+OPERATE_RET dp_get_pump_config(INT_T *mode, INT_T *dnd, INT_T *start, INT_T *end)
+{
+    if (!sg_lock) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = tal_mutex_lock(sg_lock);
+    if (rt != OPRT_OK) return rt;
+    *mode = sg_values[IDX_WATER_DP_WORK_MODE];
+    *dnd = sg_values[IDX_WATER_DP_DND];
+    *start = sg_values[IDX_WATER_DP_DND_START];
+    *end = sg_values[IDX_WATER_DP_DND_END];
+    tal_mutex_unlock(sg_lock);
+    return OPRT_OK;
+}
+
+OPERATE_RET dp_toggle_work_mode(VOID_T)
+{
+    DP_MSG_T msg = { .type = DP_MSG_TOGGLE_MODE };
+    return dp_enqueue(&msg);
+}
+
+/* 0=尚无有效帧，1=正常，2=低水位。只有采样任务写入。 */
+static UINT32_T sg_low_water;
+
+VOID_T dp_update_low_water(BOOL_T low)
+{
+    __atomic_store_n(&sg_low_water, low ? 2u : 1u, __ATOMIC_RELEASE);
+}
+
+BOOL_T dp_low_water(VOID_T)
+{
+    return __atomic_load_n(&sg_low_water, __ATOMIC_ACQUIRE) == 2u;
 }
 
 /* 先校验再入队，非法参数可立即反馈给 UART 或业务调用方。 */
@@ -542,6 +580,7 @@ STATIC OPERATE_RET enqueue_report(WATER_DP_ID_E dpid, INT_T value, BOOL_T teleme
 /* 只有分发线程更新上报缓存并提交 SDK；调用 SDK 时不持锁。 */
 STATIC OPERATE_RET process_report(UINT_T i, INT_T value, BOOL_T telemetry)
 {
+    if (i == IDX_WATER_DP_SWITCH) value = TRUE;
     TY_OBJ_DP_S dp = make_dp(i, value);
     OPERATE_RET rt = tal_mutex_lock(sg_lock);
     if (rt != OPRT_OK) return rt;
@@ -691,7 +730,7 @@ OPERATE_RET set_filter_age(INT_T value)
 STATIC VOID_T dp_dispatch_task(VOID_T *arg)
 {
     DP_MSG_T msg;
-    UINT32_T heap_log_ms = 0;
+    UINT32_T heap_log_ms = 0, low_sent = 0;
     (void)arg;
     for (;;) {
         if (sg_settings_dirty && (UINT32_T)tal_system_get_millisecond() - sg_settings_last_save_ms >=
@@ -724,10 +763,26 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
             case DP_MSG_INTAKE:
                 water_intake_report_add(msg.data.intake.qml, msg.data.intake.day, msg.data.intake.stamp);
                 break;
+            case DP_MSG_TOGGLE_MODE: {
+                INT_T mode;
+                if (dp_get_setting(WATER_DP_WORK_MODE, &mode) == OPRT_OK) {
+                    mode = mode == WATER_MODE_CONTINUOUS ? WATER_MODE_MOTION : WATER_MODE_CONTINUOUS;
+                    TAL_PR_NOTICE("K1 mode=%d", mode);
+                    log_report_error(process_report(IDX_WATER_DP_WORK_MODE, mode, FALSE));
+                }
+                break;
+            }
             default:
                 TAL_PR_WARN("DP dispatcher unknown msg=%u", (UINT_T)msg.type);
                 break;
             }
+        }
+        UINT32_T low = __atomic_load_n(&sg_low_water, __ATOMIC_ACQUIRE);
+        if (!get_mqc_conn_stat()) low_sent = 0;
+        else if (low && low_sent != low) {
+            OPERATE_RET rt = dp_publish_fault_bits(WATER_FAULT_LOW_WATER, low == 2u ? WATER_FAULT_LOW_WATER : 0u);
+            if (rt == OPRT_OK) low_sent = low;
+            TAL_PR_NOTICE("WATER DP23 low=%u rt=%d", (UINT_T)(low == 2u), rt);
         }
         water_intake_report_poll();
         water_stack_monitor_poll("dp_dispatch");

@@ -53,8 +53,15 @@ OPERATE_RET dp_sync_state(VOID_T);
 
 /* 读取缓存中的可写设置；枚举返回的是 JSON 下标。 */
 OPERATE_RET dp_get_setting(WATER_DP_ID_E dpid, INT_T *value);
-/* 同时读取 DP1/DP2，供水泵状态机使用。 */
+/* 兼容接口：设备始终开机，mode 为用户配置。 */
 OPERATE_RET dp_get_pump_settings(BOOL_T *power, INT_T *mode);
+
+/* 水泵读取同一批用户设置；短按事件由 DP 线程执行切换和 KV 写入。 */
+OPERATE_RET dp_get_pump_config(INT_T *mode, INT_T *dnd, INT_T *start, INT_T *end);
+OPERATE_RET dp_toggle_work_mode(VOID_T);
+/* 真实水位低阈值和换芯状态供 LED 使用；DP23 合并各自的位。 */
+VOID_T dp_update_low_water(BOOL_T low);
+BOOL_T dp_low_water(VOID_T);
 
 /* 排队上报本地采集的只读数值或位图；返回值表示入队结果。 */
 OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value);

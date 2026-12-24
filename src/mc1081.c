@@ -7,6 +7,7 @@
 #include "water_level_algorithm.h"
 #include "water_intake.h"
 #include "water_daily.h"
+#include "water_output_policy.h"
 #include "water_intake_report.h"
 #include "water_level_calibration.h"
 #include "water_level_calibration_store.h"
@@ -496,6 +497,8 @@ static VOID_T mc1081_task(VOID_T *arg)
                                   level / 100u, level % 100u);
                 }
             }
+            /* 见底检测使用每个有效帧的即时算法结果，不等待雷达和饮水结算。 */
+            dp_update_low_water(water_level_is_low(level));
             unsigned kind = ticket & WATER_INTAKE_KIND_MASK;
             UINT32_T day, stamp;
             BOOL_T clock_ok = water_intake_clock(&day, &stamp);

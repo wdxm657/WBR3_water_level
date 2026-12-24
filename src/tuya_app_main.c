@@ -551,8 +551,6 @@ STATIC VOID_T user_main(VOID_T)
     TAL_PR_DEBUG("device_init in");
     /* 首先初始化板级输出，水泵保持关闭，直到恢复用户配置。 */
     TUYA_CALL_ERR_LOG(water_board_io_init());
-    TUYA_CALL_ERR_LOG(water_led_595_start());     /* 74HC595 LED 测试线程 */
-    app_key_init(WATER_K1_PIN);                   /* K1 按键线程 */
 
     /* DB 已初始化，先恢复 DP 设置，再启动水泵控制及 SDK 回调。 */
     TUYA_CALL_ERR_LOG(dp_process_init());
@@ -560,6 +558,10 @@ STATIC VOID_T user_main(VOID_T)
         TUYA_CALL_ERR_LOG(water_board_input_start()); /* HALL/雷达、水泵及饮水结算状态机 */
         TUYA_CALL_ERR_LOG(water_mc1081_start());      /* 独立采样线程，不放入 __soc_device_init */
         TUYA_CALL_ERR_LOG(__soc_device_init());
+        if (rt == OPRT_OK) {
+            app_key_init(WATER_K1_PIN);               /* SDK 和 DP 已就绪。 */
+            TUYA_CALL_ERR_LOG(water_led_595_start()); /* 状态灯；逐灯测试仅在显式打开时启用。 */
+        }
     }
     (void)rt;
     return;

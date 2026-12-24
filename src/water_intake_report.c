@@ -40,6 +40,21 @@ static BOOL_T sg_daily_dirty, sg_avg_dirty, sg_alarm_dirty;
 static BOOL_T sg_filter_alarm_dirty;
 static UINT32_T sg_level_mailbox, sg_level_done;
 
+static UINT32_T sg_filter_required;
+
+BOOL_T water_intake_filter_required(VOID_T)
+{
+    return __atomic_load_n(&sg_filter_required, __ATOMIC_ACQUIRE) != 0u;
+}
+
+/* 按剩余耗水容量判断，不以是否已向云端上报为准。 */
+static VOID_T update_filter_required(VOID_T)
+{
+    const WATER_DAILY_T *daily = &sg_record.daily;
+    BOOL_T required = daily->count && water_daily_days(daily, WATER_FILTER_CAP_QML - daily->filter_used_qml) == 0u;
+    __atomic_store_n(&sg_filter_required, required ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 VOID_T water_intake_report_level(UINT16_T level)
 {
     /* 单生产者邮箱，低位保存水位；序号变化即表示有新的有效结算帧。 */
@@ -99,6 +114,7 @@ static VOID_T load_record(VOID_T)
     if (p != NULL) (void)wd_common_free_data(p);
     sg_record.magic = INTAKE_MAGIC;
     sg_loaded = TRUE;
+    update_filter_required();
     sg_today_dirty = sg_daily_dirty = sg_avg_dirty = sg_alarm_dirty = sg_filter_alarm_dirty = TRUE;
 }
 
@@ -122,6 +138,7 @@ static VOID_T advance_day(UINT32_T day)
     TAL_PR_NOTICE("INTAKE day rollover from=%u to=%u", sg_record.day, day);
     if (sg_record.day != 0u) {
         water_daily_close(&sg_record.daily, sg_record.day, sg_record.total_qml, day);
+        update_filter_required();
         TAL_PR_NOTICE("DAILY close day=%u qml=%u history=%u alarm_day=%u alarm=%u filter_qml=%u",
                       sg_record.day, sg_record.total_qml, sg_record.daily.count, day,
                       sg_record.daily.alarm, sg_record.daily.filter_used_qml);
@@ -181,6 +198,7 @@ VOID_T water_intake_filter_replace(VOID_T)
     load_record();
     if (water_intake_clock(&day, &stamp)) advance_day(day);
     water_daily_replace(&sg_record.daily, sg_record.total_qml);
+    update_filter_required();
     sg_dirty = sg_daily_dirty = sg_filter_alarm_dirty = TRUE;
     (void)save_record();
     TAL_PR_NOTICE("DAILY filter replaced baseline_qml=%u history=%u", sg_record.total_qml, sg_record.daily.count);
