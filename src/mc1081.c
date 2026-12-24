@@ -6,6 +6,7 @@
 #include "mqc_app.h"
 #include "water_level_algorithm.h"
 #include "water_intake.h"
+#include "water_daily.h"
 #include "water_intake_report.h"
 #include "water_level_calibration.h"
 #include "water_level_calibration_store.h"
@@ -322,7 +323,7 @@ static VOID_T mc1081_task(VOID_T *arg)
     BOOL_T tank_place_pending = FALSE;
     UINT32_T tank_placed_ms = 0;
     WATER_INTAKE_BASELINE_T intake_base = {0};
-    UINT32_T intake_epoch = 0, consumed_ticket = 0, tank_epoch = 0;
+    UINT32_T intake_epoch = 0, consumed_ticket = 0, published_level_ticket = 0, tank_epoch = 0;
     UINT32_T pending_day = 0, pending_stamp = 0;
     UINT16_T pending_qml = 0;
     BOOL_T sampling = FALSE;
@@ -499,9 +500,15 @@ static VOID_T mc1081_task(VOID_T *arg)
             UINT32_T day, stamp;
             BOOL_T clock_ok = water_intake_clock(&day, &stamp);
             if (!clock_ok) intake_base.valid = false;
-            if (kind != WATER_INTAKE_IDLE && ticket != consumed_ticket && !pending_qml &&
+            BOOL_T settled_frame = kind != WATER_INTAKE_IDLE &&
                 epoch == water_board_intake_epoch() && ticket == water_board_intake_ticket() &&
-                water_board_intake_allowed() && clock_ok) {
+                water_board_intake_allowed();
+            if (settled_frame && ticket != published_level_ticket) {
+                published_level_ticket = ticket;
+                water_board_uv_cycle(water_daily_uv_ms((uint16_t)level));
+                water_intake_report_level((UINT16_T)level);
+            }
+            if (settled_frame && ticket != consumed_ticket && !pending_qml && clock_ok) {
                 BOOL_T was_valid = intake_base.valid;
                 UINT16_T before = intake_base.level;
                 UINT16_T qml = water_intake_eval(&intake_base, kind, (uint16_t)level);

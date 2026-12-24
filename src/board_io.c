@@ -1,5 +1,6 @@
 #include "board_io.h"
 #include "water_intake.h"
+#include "water_daily.h"
 #include "led_74hc595.h"
 #include "dp_process.h"
 #include "tal_log.h"
@@ -18,6 +19,9 @@ static BOOL_T sg_uv_ready;
 static BOOL_T sg_hall_ready;
 static BOOL_T sg_radar_ready;
 static BOOL_T sg_uv_enabled;
+/* 单写者邮箱：低 22 位为时长，高位为更新序号，0 时长表示关灯。 */
+static UINT32_T sg_uv_request, sg_uv_manual_seq;
+#define UV_DURATION_MASK ((1u << 22) - 1u)
 static THREAD_HANDLE sg_input_thread;
 
 OPERATE_RET water_board_io_init(VOID_T)
@@ -76,12 +80,22 @@ OPERATE_RET water_board_motor_set(BOOL_T enable)
     return rt;
 }
 
-OPERATE_RET water_board_uv_set(BOOL_T enable)
+static OPERATE_RET board_uv_write(BOOL_T enable)
 {
+    BOOL_T removed;
+    if (enable && (water_board_hall_get(&removed) != OPRT_OK || removed)) return OPRT_RESOURCE_NOT_READY;
     OPERATE_RET rt = board_output_set(WATER_UV_CON_PIN, sg_uv_ready, enable, WATER_UV_OFF_LEVEL);
     /* 输出状态同步打印，方便上位机直接显示紫外灯当前状态。 */
-    if (rt == OPRT_OK) sg_uv_enabled = enable;
+    if (rt == OPRT_OK) __atomic_store_n(&sg_uv_enabled, enable, __ATOMIC_RELEASE);
     TAL_PR_NOTICE("UV_CON state=%u rt=%d", enable ? 1u : 0u, rt);
+    return rt;
+}
+
+/* 串口手动控制取消当前自动周期，下一个有效水位窗口才重新接管。 */
+OPERATE_RET water_board_uv_set(BOOL_T enable)
+{
+    OPERATE_RET rt = board_uv_write(enable);
+    if (rt == OPRT_OK) (void)__atomic_add_fetch(&sg_uv_manual_seq, 1u, __ATOMIC_RELEASE);
     return rt;
 }
 
@@ -107,7 +121,7 @@ OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor
     rt = tkl_gpio_read(WATER_RADAR_O_PIN, &level);
     if (rt != OPRT_OK) return rt;
     *radar = (level == TUYA_GPIO_LEVEL_HIGH);
-    *uv = sg_uv_enabled;
+    *uv = __atomic_load_n(&sg_uv_enabled, __ATOMIC_ACQUIRE);
     return water_595_motor_get(motor);
 }
 
@@ -255,6 +269,51 @@ static VOID_T board_intake_poll(WATER_INTAKE_GATE_T *gate, const BOARD_INPUT_STA
     }
 }
 
+VOID_T water_board_uv_cycle(UINT32_T duration_ms)
+{
+    UINT32_T req = __atomic_load_n(&sg_uv_request, __ATOMIC_RELAXED);
+    if (duration_ms > WATER_UV_FULL_MS) duration_ms = WATER_UV_FULL_MS;
+    __atomic_store_n(&sg_uv_request, ((req & ~UV_DURATION_MASK) + UV_DURATION_MASK + 1u) | duration_ms,
+                     __ATOMIC_RELEASE);
+}
+
+/* 延时由现有 IO 任务处理，不在采样任务 sleep；取桶或关机取消自动周期。 */
+static VOID_T board_uv_poll(BOOL_T present)
+{
+    static UINT32_T seen, started, duration, manual_seen;
+    static BOOL_T stopping;
+    UINT32_T req = __atomic_load_n(&sg_uv_request, __ATOMIC_ACQUIRE);
+    UINT32_T now = (UINT32_T)tal_system_get_millisecond();
+    BOOL_T power = FALSE;
+    INT_T mode;
+    UINT32_T manual = __atomic_load_n(&sg_uv_manual_seq, __ATOMIC_ACQUIRE);
+    if (manual != manual_seen) {
+        manual_seen = manual;
+        seen = req;
+        duration = 0;
+        stopping = FALSE;
+    }
+    if (!present || dp_get_pump_settings(&power, &mode) != OPRT_OK || !power) {
+        /* 手动串口仍可在 APP 关机但桶在位时测灯，不允许取桶亮灯。 */
+        if (duration || !present) stopping = TRUE;
+        duration = 0;
+        seen = req;
+    } else if (req != seen) {
+        seen = req;
+        duration = req & UV_DURATION_MASK;
+        started = now;
+        stopping = !duration;
+        TAL_PR_DEBUG("UV cycle duration_ms=%u", duration);
+    }
+    if (duration && now - started >= duration) {
+        duration = 0;
+        stopping = TRUE;
+    }
+    BOOL_T enabled = __atomic_load_n(&sg_uv_enabled, __ATOMIC_ACQUIRE);
+    if (stopping && (!enabled || board_uv_write(FALSE) == OPRT_OK)) stopping = FALSE;
+    else if (duration && !enabled) (void)board_uv_write(TRUE);
+}
+
 static VOID_T board_input_task(VOID_T *arg)
 {
     BOARD_INPUT_STATE_T hall = {0};
@@ -279,6 +338,7 @@ static VOID_T board_input_task(VOID_T *arg)
         water_pump_poll(&pump, &radar);
 #endif
         board_intake_poll(&intake, &hall, &radar);
+        board_uv_poll(present);
         tal_system_sleep(WATER_INPUT_POLL_MS);
     }
 }

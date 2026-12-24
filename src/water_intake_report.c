@@ -1,5 +1,6 @@
 #include "water_intake_report.h"
 #include "water_intake.h"
+#include "water_daily.h"
 #include "dp_process.h"
 #include "mqc_app.h"
 #include "tal_log.h"
@@ -25,6 +26,8 @@ typedef struct {
 typedef struct {
     UINT32_T magic, day, total_qml, count;
     INTAKE_EVENT_T events[INTAKE_CAPACITY];
+    UINT32_T legacy_checksum; /* 保持旧记录前缀长度，便于升级迁移。 */
+    WATER_DAILY_T daily;
     UINT32_T checksum;
 } INTAKE_RECORD_T;
 
@@ -33,6 +36,17 @@ static INTAKE_RECORD_T sg_record;
 static BOOL_T sg_loaded, sg_dirty, sg_today_dirty, sg_online;
 static UINT32_T sg_last_try;
 static BOOL_T sg_attempted;
+static BOOL_T sg_daily_dirty, sg_avg_dirty, sg_alarm_dirty;
+static BOOL_T sg_filter_alarm_dirty;
+static UINT32_T sg_level_mailbox, sg_level_done;
+
+VOID_T water_intake_report_level(UINT16_T level)
+{
+    /* 单生产者邮箱，低位保存水位；序号变化即表示有新的有效结算帧。 */
+    const UINT32_T mask = 0xffffu;
+    UINT32_T prev = __atomic_load_n(&sg_level_mailbox, __ATOMIC_RELAXED);
+    __atomic_store_n(&sg_level_mailbox, ((prev & ~mask) + mask + 1u) | level, __ATOMIC_RELEASE);
+}
 
 BOOL_T water_intake_clock(UINT32_T *day, UINT32_T *stamp)
 {
@@ -48,11 +62,11 @@ BOOL_T water_intake_clock(UINT32_T *day, UINT32_T *stamp)
     return TRUE;
 }
 
-static UINT32_T checksum(const INTAKE_RECORD_T *record)
+static UINT32_T checksum(const INTAKE_RECORD_T *record, size_t len)
 {
     const BYTE_T *p = (const BYTE_T *)record;
     UINT32_T hash = 2166136261u;
-    for (size_t i = 0; i < offsetof(INTAKE_RECORD_T, checksum); ++i)
+    for (size_t i = 0; i < len; ++i)
         hash = (hash ^ p[i]) * 16777619u;
     return hash;
 }
@@ -63,15 +77,21 @@ static VOID_T load_record(VOID_T)
     BYTE_T *p = NULL;
     UINT_T len = 0;
     OPERATE_RET rt = wd_common_read(INTAKE_KEY, &p, &len);
-    if (rt == OPRT_OK && p != NULL && len == sizeof(sg_record)) {
-        memcpy(&sg_record, p, sizeof(sg_record));
-        if (sg_record.magic != INTAKE_MAGIC || sg_record.count > INTAKE_CAPACITY ||
-            sg_record.total_qml > WATER_INTAKE_MAX_DAILY_QML || sg_record.checksum != checksum(&sg_record)) {
+    const size_t legacy_len = offsetof(INTAKE_RECORD_T, daily);
+    if (rt == OPRT_OK && p != NULL && (len == sizeof(sg_record) || len == legacy_len)) {
+        memcpy(&sg_record, p, len);
+        BOOL_T legacy = len == legacy_len;
+        BOOL_T valid = legacy ? sg_record.legacy_checksum == checksum(&sg_record, offsetof(INTAKE_RECORD_T, legacy_checksum))
+                              : sg_record.checksum == checksum(&sg_record, offsetof(INTAKE_RECORD_T, checksum));
+        if (!valid || sg_record.magic != INTAKE_MAGIC || sg_record.count > INTAKE_CAPACITY ||
+            sg_record.total_qml > WATER_INTAKE_MAX_DAILY_QML || sg_record.daily.count > WATER_DAILY_WINDOW ||
+            sg_record.daily.filter_used_qml > WATER_FILTER_CAP_QML) {
             TAL_PR_WARN("INTAKE KV invalid; initialize empty record");
             memset(&sg_record, 0, sizeof(sg_record));
         } else {
-            TAL_PR_NOTICE("INTAKE restored day=%u total_qml=%u pending=%u",
-                          sg_record.day, sg_record.total_qml, sg_record.count);
+            if (legacy) { sg_record.legacy_checksum = 0; sg_dirty = TRUE; }
+            TAL_PR_NOTICE("INTAKE restored day=%u total_qml=%u pending=%u history=%u",
+                          sg_record.day, sg_record.total_qml, sg_record.count, sg_record.daily.count);
         }
     } else if (rt == OPRT_OK) {
         TAL_PR_WARN("INTAKE KV invalid size=%u", len);
@@ -79,13 +99,13 @@ static VOID_T load_record(VOID_T)
     if (p != NULL) (void)wd_common_free_data(p);
     sg_record.magic = INTAKE_MAGIC;
     sg_loaded = TRUE;
-    sg_today_dirty = TRUE;
+    sg_today_dirty = sg_daily_dirty = sg_avg_dirty = sg_alarm_dirty = sg_filter_alarm_dirty = TRUE;
 }
 
 static BOOL_T save_record(VOID_T)
 {
     if (!sg_dirty) return TRUE;
-    sg_record.checksum = checksum(&sg_record);
+    sg_record.checksum = checksum(&sg_record, offsetof(INTAKE_RECORD_T, checksum));
     OPERATE_RET rt = wd_common_write(INTAKE_KEY, (const BYTE_T *)&sg_record, sizeof(sg_record));
     if (rt != OPRT_OK) {
         TAL_PR_ERR("INTAKE KV write failed rt=%d", rt);
@@ -100,6 +120,14 @@ static VOID_T advance_day(UINT32_T day)
     /* 不用回拨日期清除累计，等可信日期追上再继续。 */
     if (day <= sg_record.day) return;
     TAL_PR_NOTICE("INTAKE day rollover from=%u to=%u", sg_record.day, day);
+    if (sg_record.day != 0u) {
+        water_daily_close(&sg_record.daily, sg_record.day, sg_record.total_qml, day);
+        TAL_PR_NOTICE("DAILY close day=%u qml=%u history=%u alarm_day=%u alarm=%u filter_qml=%u",
+                      sg_record.day, sg_record.total_qml, sg_record.daily.count, day,
+                      sg_record.daily.alarm, sg_record.daily.filter_used_qml);
+        if (sg_record.total_qml >= WATER_DAILY_MIN_QML) sg_avg_dirty = TRUE;
+        sg_daily_dirty = sg_alarm_dirty = sg_filter_alarm_dirty = TRUE;
+    }
     sg_record.day = day;
     sg_record.total_qml = 0;
     sg_dirty = sg_today_dirty = TRUE;
@@ -144,17 +172,82 @@ VOID_T water_intake_report_add(UINT16_T qml, UINT32_T day, UINT32_T stamp)
 
 VOID_T water_intake_report_sync(VOID_T)
 {
-    sg_today_dirty = TRUE;
+    sg_today_dirty = sg_daily_dirty = sg_avg_dirty = sg_alarm_dirty = sg_filter_alarm_dirty = TRUE;
+}
+
+VOID_T water_intake_filter_replace(VOID_T)
+{
+    UINT32_T day, stamp;
+    load_record();
+    if (water_intake_clock(&day, &stamp)) advance_day(day);
+    water_daily_replace(&sg_record.daily, sg_record.total_qml);
+    sg_dirty = sg_daily_dirty = sg_filter_alarm_dirty = TRUE;
+    (void)save_record();
+    TAL_PR_NOTICE("DAILY filter replaced baseline_qml=%u history=%u", sg_record.total_qml, sg_record.daily.count);
+}
+
+static VOID_T publish_daily(UINT32_T day, UINT32_T stamp)
+{
+    WATER_DAILY_T *daily = &sg_record.daily;
+    if (sg_avg_dirty && daily->count) {
+        UINT32_T avg = water_daily_sum(daily) / (4u * daily->count);
+        OPERATE_RET rt = dp_publish_daily_value(WATER_DP_WEEK_AVG, avg > 99999u ? 99999u : avg);
+        sg_avg_dirty = rt != OPRT_OK;
+        TAL_PR_DEBUG("DAILY DP103 avg_ml=%u rt=%d", avg, rt);
+    }
+    POSIX_TM_S local;
+    BOOL_T after_seven = tal_time_get_local_time_custom(stamp, &local) == OPRT_OK && local.tm_hour >= 7;
+    if (daily->count || daily->filter_reset) {
+        UINT32_T filter = daily->count ? water_daily_days(daily, WATER_FILTER_CAP_QML - daily->filter_used_qml) : 30u;
+        BOOL_T exhausted = filter < 1u;
+        /* 不足一天的 DP3=0 和换芯告警都等到本地早 7 点，恢复值则不等待。 */
+        if (!exhausted || after_seven) {
+            if (sg_daily_dirty) {
+                UINT32_T filter_dp = filter > 90u ? 90u : filter;
+                OPERATE_RET rt = dp_publish_daily_value(WATER_DP_FILTER_DAYS, filter_dp);
+                sg_daily_dirty = rt != OPRT_OK;
+                TAL_PR_DEBUG("DAILY DP3 days=%u raw=%u rt=%d", filter_dp, filter, rt);
+            }
+            /* 换芯后仍不足一天时保留告警；有剩余寿命时只清除换芯位。 */
+            if (sg_filter_alarm_dirty) {
+                OPERATE_RET rt = dp_publish_filter_alarm(exhausted);
+                sg_filter_alarm_dirty = rt != OPRT_OK;
+                TAL_PR_DEBUG("DAILY DP23 filter day=%u required=%u rt=%d", day, (UINT_T)exhausted, rt);
+            }
+        }
+    }
+    UINT32_T level = __atomic_load_n(&sg_level_mailbox, __ATOMIC_ACQUIRE);
+    if (daily->count && level != sg_level_done) {
+        UINT32_T days = water_daily_days(daily, (level & 0xffffu) * WATER_TANK_CAP_QML / 10000u);
+        if (dp_publish_daily_value(WATER_DP_USE_TIME, days > 360u ? 360u : days) == OPRT_OK) sg_level_done = level;
+        TAL_PR_DEBUG("DAILY DP102 level=%u days=%u", level & 0xffffu, days);
+    }
+    if (sg_alarm_dirty && daily->count == WATER_DAILY_WINDOW && daily->alarm_day == day &&
+        after_seven) {
+        UINT32_T bits = daily->alarm == WATER_DAILY_HIGH ? WATER_FAULT_EXCESSIVE_INTAKE :
+                        daily->alarm == WATER_DAILY_LOW ? WATER_FAULT_LOW_INTAKE : 0u;
+        OPERATE_RET rt = dp_publish_intake_alarm(bits);
+        if (rt == OPRT_OK) sg_alarm_dirty = FALSE;
+        TAL_PR_NOTICE("DAILY DP23 intake day=%u bits=0x%x rt=%d", day, bits, rt);
+    }
 }
 
 VOID_T water_intake_report_poll(VOID_T)
 {
     UINT32_T day, stamp;
-    if (!water_intake_clock(&day, &stamp)) return;
+    if (!water_intake_clock(&day, &stamp)) {
+        /* 首日手动更换即使尚未同步时间，也允许返回默认滤芯天数。 */
+        if (sg_loaded && sg_daily_dirty && sg_record.daily.filter_reset && !sg_record.daily.count &&
+            get_mqc_conn_stat() && save_record() &&
+            dp_publish_daily_value(WATER_DP_FILTER_DAYS, 30) == OPRT_OK) sg_daily_dirty = FALSE;
+        return;
+    }
     load_record();
     advance_day(day);
+    /* 首日的结算帧不积压给第二天；有平均值后等下一笔有效取样。 */
+    if (!sg_record.daily.count) sg_level_done = __atomic_load_n(&sg_level_mailbox, __ATOMIC_ACQUIRE);
     BOOL_T online = get_mqc_conn_stat();
-    if (!online || !sg_online) sg_today_dirty = TRUE;
+    if (!online || !sg_online) sg_today_dirty = sg_daily_dirty = sg_avg_dirty = sg_filter_alarm_dirty = TRUE;
     if (online && !sg_online) sg_attempted = FALSE;
     sg_online = online;
     UINT32_T now = (UINT32_T)tal_system_get_millisecond();
@@ -169,6 +262,7 @@ VOID_T water_intake_report_poll(VOID_T)
         TAL_PR_DEBUG("INTAKE DP101 submit day=%u ml=%d rt=%d", day, today.value.dp_value, rt);
         if (rt == OPRT_OK) sg_today_dirty = FALSE;
     }
+    publish_daily(day, stamp);
     for (UINT_T i = 0; i < sg_record.count; ++i) {
         const INTAKE_EVENT_T *e = &sg_record.events[i];
         if (e->day != day && (!WATER_INTAKE_HISTORY_REPORT || e->day > day)) continue;

@@ -62,6 +62,11 @@ OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value);
 /* 排队设置并上报对象 DP；返回值表示入队结果，不接受 DP110 等瞬时动作。 */
 OPERATE_RET dp_set_and_report(WATER_DP_ID_E dpid, INT_T value);
 
+/* 仅供 DP 分发线程：发布日统计，并且只更新 DP23 的饮水告警位。 */
+OPERATE_RET dp_publish_daily_value(WATER_DP_ID_E id, INT_T value);
+OPERATE_RET dp_publish_intake_alarm(UINT32_T bits);
+OPERATE_RET dp_publish_filter_alarm(BOOL_T required);
+
 /* 具名业务接口统一复用 DP 工作队列。 */
 OPERATE_RET set_power_value(INT_T value); /* DP1：总开关，0 关 / 1 开。 */
 OPERATE_RET set_work_mode(INT_T value); /* DP2：出水模式，0 持续 / 1 感应。 */

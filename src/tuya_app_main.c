@@ -174,7 +174,7 @@ STATIC VOID_T __soc_dev_dp_query_cb(IN CONST TY_DP_QUERY_S *dp_qry)
 STATIC VOID_T __soc_dev_obj_dp_cmd_cb(IN CONST TY_RECV_OBJ_DP_S *dp)
 {
 
-    TAL_PR_DEBUG("SOC Rev DP Obj Cmd t1:%d t2:%d CNT:%u", dp->cmd_tp, dp->dtt_tp, dp->dps_cnt);
+    TAL_PR_DEBUG("SOC Rev DP Obj Cmd dpid: %d CNT:%u", dp->dps->dpid, dp->dps_cnt);
 
     /* 回调只转发；校验、状态更新和回报由 DP 模块负责。 */
     dp_obj_process(dp->dps, dp->dps_cnt);

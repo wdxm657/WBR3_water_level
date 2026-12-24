@@ -367,7 +367,7 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
             continue;
         }
         if (idx == IDX_WATER_DP_FILTER_REPLACE) {
-            /* DP110 是瞬时触发按钮，true 请求重报滤芯状态，按钮回报 false。 */
+            /* DP110 是瞬时触发按钮，true 更换滤芯，按钮回报 false。 */
             report_filter_status |= value != 0;
             sg_values[idx] = FALSE;
         } else if (sg_values[idx] != value) {
@@ -375,11 +375,6 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
             settings_changed = TRUE;
         }
         applied[idx] = TRUE;
-    }
-    if (report_filter_status) {
-        /* 重报当前 DP3/DP109，不改写两个计数；DP110 排在同一批回报的末尾。 */
-        applied[IDX_WATER_DP_FILTER_DAYS] = TRUE;
-        applied[IDX_WATER_DP_FILTER_AGE] = TRUE;
     }
     for (i = 0; i < DP_COUNT; ++i) {
         if (applied[i]) {
@@ -391,6 +386,7 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
         sg_settings_dirty = TRUE;
         settings_save();
     }
+    if (report_filter_status) water_intake_filter_replace();
     if (reply_count != 0) {
         log_report_error(dp_debug_report_obj("echo", DP_TX_FORCE, reply, reply_count));
     }
@@ -559,6 +555,33 @@ STATIC OPERATE_RET process_report(UINT_T i, INT_T value, BOOL_T telemetry)
     }
     return dp_debug_report_obj(telemetry ? "telemetry" : "set",
                                telemetry ? DP_TX_NORMAL : DP_TX_FORCE, &dp, 1);
+}
+
+OPERATE_RET dp_publish_daily_value(WATER_DP_ID_E id, INT_T value)
+{
+    INT_T idx = find_dp(id);
+    if (idx < 0 || value < 0 || value > sg_specs[idx].max) return OPRT_INVALID_PARM;
+    return process_report((UINT_T)idx, value, FALSE);
+}
+
+/* 只替换本业务负责的位，保留缺水、饮水异常等其他告警。 */
+STATIC OPERATE_RET dp_publish_fault_bits(UINT32_T mask, UINT32_T bits)
+{
+    OPERATE_RET rt = tal_mutex_lock(sg_lock);
+    if (rt != OPRT_OK) return rt;
+    UINT32_T combined = ((UINT32_T)sg_values[IDX_WATER_DP_FAULT] & ~mask) | (bits & mask);
+    tal_mutex_unlock(sg_lock);
+    return dp_publish_daily_value(WATER_DP_FAULT, (INT_T)combined);
+}
+
+OPERATE_RET dp_publish_intake_alarm(UINT32_T bits)
+{
+    return dp_publish_fault_bits(WATER_FAULT_LOW_INTAKE | WATER_FAULT_EXCESSIVE_INTAKE, bits);
+}
+
+OPERATE_RET dp_publish_filter_alarm(BOOL_T required)
+{
+    return dp_publish_fault_bits(WATER_FAULT_FILTER_REPLACE, required ? WATER_FAULT_FILTER_REPLACE : 0u);
 }
 
 OPERATE_RET dp_report_telemetry(WATER_DP_ID_E dpid, INT_T value)
