@@ -80,6 +80,17 @@ OPERATE_RET water_board_uv_set(BOOL_T enable)
     return rt;
 }
 
+/* HALL 高电平表示水箱被拿走，低电平表示水箱已安放。 */
+OPERATE_RET water_board_hall_get(BOOL_T *hall)
+{
+    TUYA_GPIO_LEVEL_E level;
+    if (hall == NULL) return OPRT_INVALID_PARM;
+    if (!sg_hall_ready) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = tkl_gpio_read(WATER_HALL_PIN, &level);
+    if (rt == OPRT_OK) *hall = (level == TUYA_GPIO_LEVEL_HIGH);
+    return rt;
+}
+
 OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor, BOOL_T *uv)
 {
     TUYA_GPIO_LEVEL_E level;

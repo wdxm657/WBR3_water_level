@@ -7,6 +7,7 @@
 #include "water_level_algorithm.h"
 #include "water_level_calibration.h"
 #include "water_level_calibration_store.h"
+#include "board_io.h"
 #include "tal_log.h"
 #include "tal_system.h"
 #include "tal_thread.h"
@@ -27,6 +28,8 @@ extern void rtw_udelay_os(int us);
 /* 传感器连续采样，DP10 提交频率独立限制为最多每秒一次。 */
 #define WATER_LEVEL_DP_REPORT_MS 1000u
 #define WATER_LEVEL_DP_READY_DELAY_MS 2000u
+/* 水箱从拿走到重新安放后，稳定等待 5 秒再判断自动满杯标定。 */
+#define WATER_TANK_SETTLE_MS 5000u
 
 #if WATER_MC1081_ADDR < 0x70 || WATER_MC1081_ADDR > 0x73
 #error "WATER_MC1081_ADDR must be 0x70..0x73"
@@ -312,6 +315,10 @@ static VOID_T mc1081_task(VOID_T *arg)
     UINT32_T mqtt_ready_since_ms = 0;
     BOOL_T report_attempted = FALSE;
     BOOL_T mqtt_ready_timing = FALSE;
+    BOOL_T hall_state_known = FALSE;
+    BOOL_T hall_removed = FALSE;
+    BOOL_T tank_place_pending = FALSE;
+    UINT32_T tank_placed_ms = 0;
     (void)arg;
     /* TuyaOS DB 已在 app 主流程中初始化；先恢复 KV，再开始计算/打印水位。 */
     if (water_level_calibration_store_load()) {
@@ -404,6 +411,49 @@ static VOID_T mc1081_task(VOID_T *arg)
             unsigned level = water_level_update(caps_ff);
             ++level_sequence;
             snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
+
+            /* 只对实际观察到的“拿走→安放”转换计时；启动时已安放不触发标定。 */
+            BOOL_T hall_removed_now;
+            OPERATE_RET hall_rt = water_board_hall_get(&hall_removed_now);
+            if (hall_rt == OPRT_OK) {
+                if (!hall_state_known) {
+                    hall_state_known = TRUE;
+                    hall_removed = hall_removed_now;
+                } else if (hall_removed_now && !hall_removed) {
+                    /* 水箱再次被拿走，取消尚未完成的安放判定。 */
+                    hall_removed = TRUE;
+                    tank_place_pending = FALSE;
+                    TAL_PR_NOTICE("HALL tank removed; cancel pending full calibration");
+                } else if (!hall_removed_now && hall_removed) {
+                    hall_removed = FALSE;
+                    tank_placed_ms = now_ms;
+                    tank_place_pending = TRUE;
+                    TAL_PR_NOTICE("HALL tank placed; full calibration check in %u ms",
+                                  (unsigned)WATER_TANK_SETTLE_MS);
+                }
+
+                if (tank_place_pending && !hall_removed_now &&
+                    now_ms - tank_placed_ms >= WATER_TANK_SETTLE_MS) {
+                    /* level 是本帧算法结果（百分之一百分点），不是 DP10 的 30 帧均值。 */
+                    tank_place_pending = FALSE;
+                    if (level > 9500u) {
+                        if (water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
+                            runtime_calibrated = TRUE;
+                            BOOL_T saved = water_level_calibration_store_save();
+                            calibration_source = saved ? "kv" : "runtime";
+                            TAL_PR_NOTICE("HALL auto full calibration applied level=%u.%02u persist=%s",
+                                          level / 100u, level % 100u, saved ? "kv" : "failed");
+                        } else {
+                            TAL_PR_WARN("HALL auto full calibration rejected: invalid span");
+                        }
+                    } else {
+                        TAL_PR_NOTICE("HALL auto full calibration skipped level=%u.%02u (threshold >95.00)",
+                                      level / 100u, level % 100u);
+                    }
+                }
+            } else {
+                TAL_PR_WARN("HALL read failed during tank calibration check: %d", hall_rt);
+            }
             if (mqtt_ready && mqtt_ready_timing &&
                 now_ms - mqtt_ready_since_ms >= WATER_LEVEL_DP_READY_DELAY_MS &&
                 (!report_attempted || now_ms - last_report_ms >= WATER_LEVEL_DP_REPORT_MS)) {

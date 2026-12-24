@@ -1,5 +1,6 @@
 """双串口调试：直接显示固件数据，命令面板复用 DP 串口工具。"""
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -8,7 +9,7 @@ from PyQt6.QtCore import QIODevice, Qt
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen
 from PyQt6.QtSerialPort import QSerialPort, QSerialPortInfo
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+    QApplication, QComboBox, QDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
     QHeaderView, QPlainTextEdit, QPushButton, QSplitter, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget, QSizePolicy,
 )
@@ -170,6 +171,159 @@ class SampleChart(QWidget):
             x += 68
 
 
+class DraggableValueCard(QFrame):
+    """浮动监控窗中的单个 KV 卡片，可在画布中任意拖动。"""
+
+    def __init__(self, name, parent=None):
+        super().__init__(parent)
+        self.setObjectName("draggableValueCard")
+        self.setFixedSize(250, 105)
+        self.setStyleSheet("""
+            QFrame#draggableValueCard { background:#30343b; border:1px solid #555d68;
+                border-radius:8px; }
+            QLabel#cardName { color:#aeb8c5; font-size:13px; border:0; }
+            QLabel#cardValue { color:#f3f4f6; font-size:20px; font-weight:600; border:0; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(6)
+        self.name_label = QLabel(name)
+        self.name_label.setObjectName("cardName")
+        self.name_label.setWordWrap(True)
+        self.name_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.value_label = QLabel("--")
+        self.value_label.setObjectName("cardValue")
+        self.value_label.setWordWrap(True)
+        # 让鼠标事件落到卡片本身，卡片任意位置都可直接拖动。
+        self.value_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.name_label)
+        layout.addWidget(self.value_label, 1)
+        self._drag_offset = None
+        self.position_changed = None
+
+    def set_value(self, text, color=None):
+        self.value_label.setText(str(text))
+        self.value_label.setStyleSheet("color:{}; border:0;".format(color or "#f3f4f6"))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.position().toPoint()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            parent = self.parentWidget()
+            target = parent.mapFromGlobal(event.globalPosition().toPoint() - self._drag_offset)
+            x = max(0, min(target.x(), parent.width() - self.width()))
+            y = max(0, min(target.y(), parent.height() - self.height()))
+            self.move(x, y)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        was_dragging = self._drag_offset is not None
+        self._drag_offset = None
+        if was_dragging and self.position_changed is not None:
+            self.position_changed()
+        super().mouseReleaseEvent(event)
+
+
+class FloatingValueMonitor(QDialog):
+    """只显示 KV 数据的弹窗；卡片位置保存到本地 JSON 并在下次启动恢复。"""
+
+    DEFAULT_POSITIONS = {
+        # C2/C3/C4 实测值、空杯值、满杯值按列对齐，方便直接横向比较。
+        "C2": (18, 18), "C3": (286, 18), "C4": (554, 18),
+        "EMPTY_C2": (18, 140), "EMPTY_C3": (286, 140), "EMPTY_C4": (554, 140),
+        "FULL_C2": (18, 262), "FULL_C3": (286, 262), "FULL_C4": (554, 262),
+        "Level": (18, 384), "DP10": (286, 384), "Temp": (554, 384),
+        "HALL": (822, 384), "RADAR": (18, 506), "MOTOR": (286, 506),
+        "UV": (554, 506), "LED": (822, 506),
+    }
+
+    def __init__(self, rows, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("水位 KV 浮动监控")
+        self.resize(1200, 760)
+        self.setMinimumSize(850, 480)
+        self.layout_file = Path(__file__).with_name("water_level_gui_layout.json")
+        self.saved_positions = self._load_positions()
+        layout = QVBoxLayout(self)
+        hint = QLabel("拖动任意数据卡片即可调整位置；电容实测值与空杯/满杯标定按 C2、C3、C4 对齐。")
+        hint.setStyleSheet("color:#aeb8c5; padding:4px 8px;")
+        layout.addWidget(hint)
+        self.canvas = QWidget(self)
+        self.canvas.setStyleSheet("background:#202329;")
+        layout.addWidget(self.canvas, 1)
+        self.value_items = {}
+        card_w, card_h, gap_x, gap_y = 250, 105, 18, 18
+        for index, (_category, name, key) in enumerate(rows):
+            card = DraggableValueCard(name, self.canvas)
+            default_x, default_y = self.DEFAULT_POSITIONS.get(
+                key, (18 + (index % 4) * (card_w + gap_x),
+                      18 + (index // 4) * (card_h + gap_y)))
+            saved = self.saved_positions.get(key)
+            card.move(int(saved[0]), int(saved[1])) if isinstance(saved, list) and len(saved) == 2 else card.move(default_x, default_y)
+            card.position_changed = self.save_positions
+            card.show()
+            self.value_items[key] = card
+
+    def _load_positions(self):
+        """读取本地卡片坐标；配置文件缺失/损坏时使用默认布局。"""
+        try:
+            with self.layout_file.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return {}
+            positions = {}
+            for key, value in data.items():
+                if isinstance(value, list) and len(value) == 2:
+                    try:
+                        x, y = int(value[0]), int(value[1])
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if x >= 0 and y >= 0:
+                        positions[str(key)] = [x, y]
+            return positions
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def save_positions(self):
+        """拖动结束后立即保存所有卡片位置，便于下次启动恢复。"""
+        positions = {key: [card.x(), card.y()] for key, card in self.value_items.items()}
+        try:
+            with self.layout_file.open("w", encoding="utf-8") as f:
+                json.dump(positions, f, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            print("KV 卡片位置保存失败: {}".format(exc))
+
+    def set_value(self, key, text, color=None):
+        # 实时电容和温度卡片只显示单位值，避免 raw 字段过长挤出卡片。
+        if key in ("C2", "C3", "C4"):
+            text = str(text).split(" pF", 1)[0] + " pF"
+        elif key == "Temp":
+            text = str(text).split(" C(raw=", 1)[0] + " C"
+        if key in ("Empty", "Full"):
+            # 固件日志按 C2,C3,C4 顺序输出三项标定值，拆成三张独立卡片。
+            values = [value.strip() for value in str(text).split(",")]
+            prefix = key.upper()
+            for channel, value in zip(("C2", "C3", "C4"), values):
+                card = self.value_items.get("{}_{}".format(prefix, channel))
+                if card is not None:
+                    card.set_value("{} pF".format(value), color)
+            return
+        card = self.value_items.get(key)
+        if card is not None:
+            card.set_value(text, color)
+
+    def closeEvent(self, event):
+        self.save_positions()
+        super().closeEvent(event)
+
+
 class WaterLevelWindow(QWidget):
     def __init__(self):
         super().__init__()
@@ -192,8 +346,10 @@ class WaterLevelWindow(QWidget):
         self.align_button = QPushButton("切换到 C4 底部对齐图")
         self.align_button.setCheckable(True)
         self.align_button.toggled.connect(self.toggle_cap_view)
+        self.monitor_button = QPushButton("打开 KV 浮动面板")
+        self.monitor_button.clicked.connect(self.show_floating_monitor)
         row = QHBoxLayout()
-        for widget in (self.port, self.baud, refresh, self.connect_button, clear, self.align_button):
+        for widget in (self.port, self.baud, refresh, self.connect_button, clear, self.align_button, self.monitor_button):
             row.addWidget(widget)
         self.raw_log = QPlainTextEdit(readOnly=True, maximumBlockCount=1000)
         self.raw_log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -226,42 +382,31 @@ class WaterLevelWindow(QWidget):
         log_layout.setSpacing(8)
         log_layout.addWidget(self.cap_chart, 1)
         log_layout.addWidget(self.level_chart, 1)
-        # 右侧信息全部按 Key-Value 表格显示，充分利用宽屏空间。
+        # 浮动窗中的实时监控项目；主窗口不再重复显示这些 KV。
         table_rows = [
             ("传感器", "固件水位 (%)", "Level"), ("传感器", "DP10 平均值 (%)", "DP10"),
             ("传感器", "C2 顶部", "C2"), ("传感器", "C3 中部", "C3"),
             ("传感器", "C4 底部", "C4"), ("传感器", "温度", "Temp"),
-            ("标定", "空杯标定 (C2,C3,C4 pF)", "Empty"),
-            ("标定", "满杯标定 (C2,C3,C4 pF)", "Full"),
+            ("空杯", "空杯标定 · C2", "EMPTY_C2"),
+            ("空杯", "空杯标定 · C3", "EMPTY_C3"),
+            ("空杯", "空杯标定 · C4", "EMPTY_C4"),
+            ("满杯", "满杯标定 · C2", "FULL_C2"),
+            ("满杯", "满杯标定 · C3", "FULL_C3"),
+            ("满杯", "满杯标定 · C4", "FULL_C4"),
             ("IO", "HALL 霍尔", "HALL"), ("IO", "O 雷达", "RADAR"),
             ("IO", "Motor_CON 水泵", "MOTOR"), ("IO", "UV_CON 紫外灯", "UV"),
             ("IO", "74HC595 LED", "LED"),
         ]
-        self.value_items = {}
-        self.data_table = QTableWidget(len(table_rows), 3)
-        self.data_table.setHorizontalHeaderLabels(["类别", "项目", "当前值"])
-        self.data_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.data_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        self.data_table.setAlternatingRowColors(True)
-        self.data_table.verticalHeader().setVisible(False)
-        header = self.data_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        for row_index, (category, name, key) in enumerate(table_rows):
-            self.data_table.setItem(row_index, 0, QTableWidgetItem(category))
-            self.data_table.setItem(row_index, 1, QTableWidgetItem(name))
-            item = QTableWidgetItem("--")
-            self.data_table.setItem(row_index, 2, item)
-            self.value_items[key] = item
+        # KV 状态只在独立弹窗显示；主窗口保留两张实时曲线和日志。
+        self.floating_monitor = FloatingValueMonitor(table_rows, self)
+        self.value_items = self.floating_monitor.value_items
         serial_log_panel = QGroupBox("日志串口数据（MC1081 采样行已转为曲线）")
         serial_log_panel.setMinimumWidth(700)
         serial_log_layout = QVBoxLayout(serial_log_panel)
         serial_log_layout.setContentsMargins(8, 12, 8, 8)
         serial_log_layout.setSpacing(6)
         serial_log_layout.addLayout(row)
-        serial_log_layout.addWidget(self.data_table, 1)
-        serial_log_layout.addWidget(self.raw_log, 2)
+        serial_log_layout.addWidget(self.raw_log, 1)
 
         self.commands = DpUartWindow(lambda name: not self.uses_port(self.serial, name))
         self.commands.io_status_received.connect(self.update_io_reply)
@@ -281,6 +426,12 @@ class WaterLevelWindow(QWidget):
         splitter.setSizes([1000, 1000])
         QVBoxLayout(self).addWidget(splitter)
         self.refresh_ports()
+
+    def show_floating_monitor(self):
+        """显示可拖拽的独立图表和数据面板。"""
+        self.floating_monitor.show()
+        self.floating_monitor.raise_()
+        self.floating_monitor.activateWindow()
 
     @staticmethod
     def uses_port(port, name):
@@ -328,28 +479,21 @@ class WaterLevelWindow(QWidget):
         self.raw_log.clear()
         self.cap_chart.clear()
         self.level_chart.clear()
-        for item in self.value_items.values():
-            item.setText("--")
-            item.setForeground(QColor("#9ca3af"))
+        for card in self.value_items.values():
+            card.set_value("--", "#9ca3af")
 
     def close_log_port(self):
         self.serial.close()
         self.pending.clear()
-        for item in self.value_items.values():
-            item.setText("--")
-            item.setForeground(QColor("#9ca3af"))
+        for card in self.value_items.values():
+            card.set_value("--", "#9ca3af")
         self.port.setEnabled(True)
         self.baud.setEnabled(True)
         self.connect_button.setText("打开日志串口")
 
     def set_value(self, key, text, color=None):
-        """更新右侧 Key-Value 表格中的值。"""
-        item = self.value_items[key]
-        item.setText(str(text))
-        if color:
-            item.setForeground(QColor(color))
-        else:
-            item.setForeground(QColor("#d1d5db"))
+        """更新浮动 KV 卡片中的值。"""
+        self.floating_monitor.set_value(key, text, color or "#d1d5db")
 
     def update_io_reply(self, line):
         """显示 UART0 主动查询返回的 IO 当前值。"""
@@ -414,7 +558,7 @@ class WaterLevelWindow(QWidget):
                 # MC1081 高频采样行不再进入文字框，只更新字段和曲线。
                 values = {key: value.strip() for key, value in FIELD.findall(line)}
                 for key, value in values.items():
-                    if key in self.value_items:
+                    if key in self.value_items or key in ("Empty", "Full"):
                         self.set_value(key, value)
                 self.cap_chart.append(values)
                 self.level_chart.append(values)
@@ -430,6 +574,7 @@ class WaterLevelWindow(QWidget):
     def closeEvent(self, event):
         self.close_log_port()
         self.commands.close_port()
+        self.floating_monitor.close()
         super().closeEvent(event)
 
 
