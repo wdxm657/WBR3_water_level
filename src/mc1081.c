@@ -29,8 +29,8 @@ extern void rtw_udelay_os(int us);
 #define MC1081_CONVERSION_WAIT_MS 1000u
 
 #define MC1081_TEMP_WAIT_MS 100u
-/* 传感器连续采样，DP10 提交频率独立限制为最多每秒一次。 */
-#define WATER_LEVEL_DP_REPORT_MS 1000u
+/* 传感器持续采样；DP10 整数百分比变化才提交，且两次尝试至少间隔 10 秒。 */
+#define WATER_LEVEL_DP_REPORT_MS 10000u
 #define WATER_LEVEL_DP_READY_DELAY_MS 2000u
 /* 水箱从拿走到重新安放后，稳定等待 5 秒再判断自动满杯标定。 */
 #define WATER_TANK_SETTLE_MS 5000u
@@ -318,6 +318,7 @@ static VOID_T mc1081_task(VOID_T *arg)
     UINT32_T last_report_ms = 0;
     UINT32_T mqtt_ready_since_ms = 0;
     BOOL_T report_attempted = FALSE;
+    INT_T last_queued_percent = -1; /* 未提交过：首个有效值允许立即提交。 */
     BOOL_T mqtt_ready_timing = FALSE;
     BOOL_T hall_state_known = FALSE;
     BOOL_T hall_removed = FALSE;
@@ -361,7 +362,6 @@ static VOID_T mc1081_task(VOID_T *arg)
             sampling = FALSE;
             intake_base.valid = false;
             tank_place_pending = FALSE;
-            report_attempted = FALSE;
             if (hall_rt == OPRT_OK) {
                 hall_state_known = TRUE;
                 hall_removed = TRUE;
@@ -410,7 +410,6 @@ static VOID_T mc1081_task(VOID_T *arg)
             water_level_reset_filters();
             intake_base.valid = false;
             tank_place_pending = FALSE;
-            report_attempted = FALSE;
             tal_system_sleep(WATER_MC1081_PERIOD_MS);
             continue;
         }
@@ -446,8 +445,7 @@ static VOID_T mc1081_task(VOID_T *arg)
         BOOL_T mqtt_ready = get_mqc_conn_stat();
         UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
         if (!mqtt_ready) {
-            /* MQTT 掉线后清除连续在线计时；重连后重新等待完整 10 秒。 */
-            report_attempted = FALSE;
+            /* 掉线只清连续在线计时，保留自动上报限频和去重状态。 */
             mqtt_ready_timing = FALSE;
         } else if (!mqtt_ready_timing) {
             mqtt_ready_since_ms = now_ms;
@@ -527,13 +525,17 @@ static VOID_T mc1081_task(VOID_T *arg)
                 consumed_ticket = ticket;
                 water_board_intake_ack(ticket);
             }
-            if (mqtt_ready && mqtt_ready_timing &&
+            INT_T report_percent = water_level_report_percent();
+            if (report_percent != last_queued_percent && mqtt_ready && mqtt_ready_timing &&
+                !dp_reports_paused() &&
                 now_ms - mqtt_ready_since_ms >= WATER_LEVEL_DP_READY_DELAY_MS &&
                 (!report_attempted || now_ms - last_report_ms >= WATER_LEVEL_DP_REPORT_MS)) {
-                /* MQTT 连续在线满 WATER_LEVEL_DP_READY_DELAY_MS 后才开始提交；此后最多每秒上报一次。 */
+                /* 等待期间不积压旧样本，到期直接提交当前的 30 帧均值。 */
                 report_attempted = TRUE;
                 last_report_ms = now_ms;
-                (void)set_water_left(water_level_report_percent());
+                OPERATE_RET report_rt = set_water_left(report_percent);
+                if (report_rt == OPRT_OK) last_queued_percent = report_percent;
+                TAL_PR_DEBUG("MC1081 DP10 auto percent=%d enqueue_rt=%d", report_percent, report_rt);
             }
         }
         /* 调试输出限速到 5 Hz，不改变传感器采样和 DP 上报频率。 */
