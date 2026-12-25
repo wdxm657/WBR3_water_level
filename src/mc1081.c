@@ -6,7 +6,6 @@
 #include "mqc_app.h"
 #include "water_level_algorithm.h"
 #include "water_intake.h"
-#include "water_daily.h"
 #include "water_output_policy.h"
 #include "water_intake_report.h"
 #include "water_level_calibration.h"
@@ -480,7 +479,7 @@ static VOID_T mc1081_task(VOID_T *arg)
             if (tank_place_pending && now_ms - tank_placed_ms >= WATER_TANK_SETTLE_MS) {
                 /* 使用本帧算法结果，而非 DP10 的 30 帧上报均值。 */
                 tank_place_pending = FALSE;
-                if (level > 9500u && water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
+                if (level > 8000u && water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
                     intake_base.valid = false;
                     runtime_calibrated = TRUE;
                     BOOL_T saved = water_level_calibration_store_save();
@@ -504,9 +503,11 @@ static VOID_T mc1081_task(VOID_T *arg)
             BOOL_T settled_frame = kind != WATER_INTAKE_IDLE &&
                 epoch == water_board_intake_epoch() && ticket == water_board_intake_ticket() &&
                 water_board_intake_allowed();
-            if (settled_frame && ticket != published_level_ticket) {
+            BOOL_T new_settlement = settled_frame && ticket != published_level_ticket;
+            water_board_uv_sample((UINT16_T)level, tank_epoch,
+                                  new_settlement && (ticket & WATER_INTAKE_RADAR_EVENT));
+            if (new_settlement) {
                 published_level_ticket = ticket;
-                water_board_uv_cycle(water_daily_uv_ms((uint16_t)level));
                 water_intake_report_level((UINT16_T)level);
             }
             if (settled_frame && ticket != consumed_ticket && !pending_qml && clock_ok) {

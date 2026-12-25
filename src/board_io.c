@@ -21,9 +21,10 @@ static BOOL_T sg_uv_ready;
 static BOOL_T sg_hall_ready;
 static BOOL_T sg_radar_ready;
 static BOOL_T sg_uv_enabled;
-/* 单写者邮箱：低 22 位为时长，高位为更新序号，0 时长表示关灯。 */
-static UINT32_T sg_uv_request, sg_uv_manual_seq;
-#define UV_DURATION_MASK ((1u << 22) - 1u)
+/* 原子邮箱：低 14 位为水位 + 1（0 表示无样本），高位为水仓世代。 */
+static UINT32_T sg_uv_level, sg_uv_motion, sg_uv_manual_seq;
+#define UV_LEVEL_BITS 14u
+#define UV_LEVEL_MASK ((1u << UV_LEVEL_BITS) - 1u)
 static THREAD_HANDLE sg_input_thread;
 
 OPERATE_RET water_board_io_init(VOID_T)
@@ -93,7 +94,7 @@ static OPERATE_RET board_uv_write(BOOL_T enable)
     return rt;
 }
 
-/* 串口手动控制取消当前自动周期，下一个有效水位窗口才重新接管。 */
+/* 串口手动控制取消当前自动周期，到下一个定时节点或雷达事件再接管。 */
 OPERATE_RET water_board_uv_set(BOOL_T enable)
 {
     OPERATE_RET rt = board_uv_write(enable);
@@ -276,47 +277,77 @@ static VOID_T board_intake_poll(WATER_INTAKE_GATE_T *gate, const BOARD_INPUT_STA
     }
 }
 
-VOID_T water_board_uv_cycle(UINT32_T duration_ms)
+VOID_T water_board_uv_sample(UINT16_T level, UINT32_T tank_epoch, BOOL_T radar_event)
 {
-    UINT32_T req = __atomic_load_n(&sg_uv_request, __ATOMIC_RELAXED);
-    if (duration_ms > WATER_UV_FULL_MS) duration_ms = WATER_UV_FULL_MS;
-    __atomic_store_n(&sg_uv_request, ((req & ~UV_DURATION_MASK) + UV_DURATION_MASK + 1u) | duration_ms,
-                     __ATOMIC_RELEASE);
+    UINT32_T sample = (tank_epoch << UV_LEVEL_BITS) | ((UINT32_T)level + 1u);
+    __atomic_store_n(&sg_uv_level, sample, __ATOMIC_RELEASE);
+    if (radar_event) __atomic_store_n(&sg_uv_motion, sample, __ATOMIC_RELEASE);
 }
 
-/* 延时由现有 IO 任务处理，不在采样任务 sleep；取桶取消自动周期。 */
+/* 取桶会使上一世代的有效帧失效，包括采样线程迟到发布的帧。 */
+static BOOL_T board_uv_sample_valid(UINT32_T sample, UINT32_T tank_epoch)
+{
+    return (sample & UV_LEVEL_MASK) != 0u &&
+           (sample & ~UV_LEVEL_MASK) == (tank_epoch << UV_LEVEL_BITS);
+}
+
+/* IO 任务统一计算自动输出；先处理到期节点，再写 GPIO，满水时跨周期不会闪灭。 */
 static VOID_T board_uv_poll(BOOL_T present)
 {
-    static UINT32_T seen, started, duration, manual_seen;
-    static BOOL_T stopping;
-    UINT32_T req = __atomic_load_n(&sg_uv_request, __ATOMIC_ACQUIRE);
+    static INT_T last_mode = -1, last_interval = -1;
+    static UINT32_T anchor, started, duration, manual_seen;
+    static BOOL_T manual_override;
+    static const UINT32_T intervals_min[] = {40u, 60u, 80u, 100u, 120u};
     UINT32_T now = (UINT32_T)tal_system_get_millisecond();
+    UINT32_T motion = __atomic_exchange_n(&sg_uv_motion, 0u, __ATOMIC_ACQ_REL);
     UINT32_T manual = __atomic_load_n(&sg_uv_manual_seq, __ATOMIC_ACQUIRE);
+    UINT32_T tank_epoch = water_board_tank_epoch();
+    INT_T mode, interval;
+    BOOL_T cycle = FALSE;
+    UINT32_T sample = 0;
+    if (dp_get_uv_config(&mode, &interval) == OPRT_OK &&
+        interval >= 0 && (UINT_T)interval < sizeof(intervals_min) / sizeof(intervals_min[0])) {
+        if (mode != last_mode || (mode == 0 && interval != last_interval)) {
+            anchor = now;
+            duration = 0;
+            manual_override = FALSE;
+            motion = 0;
+            TAL_PR_DEBUG("UV config mode=%d interval_min=%u", mode, intervals_min[interval]);
+        }
+        last_mode = mode;
+        last_interval = interval;
+        if (mode == 0 && water_uv_schedule_step(now, intervals_min[interval] * 60000u, &anchor)) {
+            /* 错过节点时只按最近一个节点计算，不补跑过去的周期。 */
+            cycle = TRUE;
+            sample = __atomic_load_n(&sg_uv_level, __ATOMIC_ACQUIRE);
+            started = anchor;
+        } else if (mode == 1 && board_uv_sample_valid(motion, tank_epoch)) {
+            cycle = TRUE;
+            sample = motion;
+            started = now;
+        }
+    }
     if (manual != manual_seen) {
         manual_seen = manual;
-        seen = req;
+        manual_override = TRUE;
         duration = 0;
-        stopping = FALSE;
+        cycle = FALSE;
     }
     if (!present) {
-        /* 水仓不在位时，即使是串口调试也不能开灯。 */
-        stopping = TRUE;
+        /* 水仓不在位时立即关灯，但定时节点继续按原间隔推进。 */
+        manual_override = FALSE;
         duration = 0;
-        seen = req;
-    } else if (req != seen) {
-        seen = req;
-        duration = req & UV_DURATION_MASK;
-        started = now;
-        stopping = !duration;
-        TAL_PR_DEBUG("UV cycle duration_ms=%u", duration);
+    } else if (cycle) {
+        manual_override = FALSE;
+        duration = board_uv_sample_valid(sample, tank_epoch) ?
+                   water_daily_uv_ms((UINT16_T)((sample & UV_LEVEL_MASK) - 1u)) : 0u;
+        TAL_PR_DEBUG("UV cycle mode=%d duration_ms=%u", last_mode, duration);
     }
-    if (duration && now - started >= duration) {
-        duration = 0;
-        stopping = TRUE;
+    if (duration && now - started >= duration) duration = 0;
+    BOOL_T target = present && duration != 0;
+    if (!manual_override && target != __atomic_load_n(&sg_uv_enabled, __ATOMIC_ACQUIRE)) {
+        (void)board_uv_write(target);
     }
-    BOOL_T enabled = __atomic_load_n(&sg_uv_enabled, __ATOMIC_ACQUIRE);
-    if (stopping && (!enabled || board_uv_write(FALSE) == OPRT_OK)) stopping = FALSE;
-    else if (duration && !enabled) (void)board_uv_write(TRUE);
 }
 
 static VOID_T board_input_task(VOID_T *arg)

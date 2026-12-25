@@ -61,6 +61,8 @@ OPERATE_RET dp_get_setting(WATER_DP_ID_E dpid, INT_T *value);
 OPERATE_RET dp_get_pump_settings(BOOL_T *power, INT_T *mode);
 
 /* 水泵读取同一批用户设置；短按事件由 DP 线程执行切换和 KV 写入。 */
+/* 同一把锁下读取杀菌模式和定时间隔，沿用 DP104/105 的 KV 设置。 */
+OPERATE_RET dp_get_uv_config(INT_T *mode, INT_T *interval);
 OPERATE_RET dp_get_pump_config(INT_T *mode, INT_T *dnd, INT_T *start, INT_T *end);
 OPERATE_RET dp_toggle_work_mode(VOID_T);
 /* 真实水位低阈值和换芯状态供 LED 使用；DP23 合并各自的位。 */

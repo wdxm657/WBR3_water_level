@@ -584,6 +584,18 @@ OPERATE_RET dp_get_pump_settings(BOOL_T *power, INT_T *mode)
     return OPRT_OK;
 }
 
+OPERATE_RET dp_get_uv_config(INT_T *mode, INT_T *interval)
+{
+    if (!mode || !interval) return OPRT_INVALID_PARM;
+    if (!sg_lock) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = tal_mutex_lock(sg_lock);
+    if (rt != OPRT_OK) return rt;
+    *mode = sg_values[IDX_WATER_DP_UV_MODE];
+    *interval = sg_values[IDX_WATER_DP_UV_INTERVAL];
+    tal_mutex_unlock(sg_lock);
+    return OPRT_OK;
+}
+
 OPERATE_RET dp_get_pump_config(INT_T *mode, INT_T *dnd, INT_T *start, INT_T *end)
 {
     if (!sg_lock) return OPRT_RESOURCE_NOT_READY;

@@ -2,8 +2,10 @@
 
 static void set_ticket(WATER_INTAKE_GATE_T *gate, uint32_t kind)
 {
-    /* 低两位是请求类型，高位区分相邻的请求和取消操作。 */
-    gate->ticket = ((gate->ticket & ~WATER_INTAKE_KIND_MASK) + 4u) | kind;
+    /* 低两位是结算类型，第 2 位记录雷达来源，其余位区分票据。 */
+    const uint32_t flags = WATER_INTAKE_KIND_MASK | WATER_INTAKE_RADAR_EVENT;
+    gate->ticket = ((gate->ticket & ~flags) + flags + 1u) | kind;
+    if (kind != WATER_INTAKE_IDLE && gate->motion) gate->ticket |= WATER_INTAKE_RADAR_EVENT;
 }
 
 void water_intake_gate_step(WATER_INTAKE_GATE_T *gate, bool enabled, bool radar_high,

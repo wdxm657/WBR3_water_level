@@ -13,6 +13,8 @@
 #define WATER_INTAKE_BASE 1u
 #define WATER_INTAKE_DRINK 2u
 #define WATER_INTAKE_KIND_MASK 3u
+/* 雷达高转低后满 10 秒，与是否需要建立饮水基准独立。 */
+#define WATER_INTAKE_RADAR_EVENT 4u
 
 typedef struct {
     bool enabled, need_base, motion, timing;
