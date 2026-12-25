@@ -322,7 +322,7 @@ static VOID_T board_uv_poll(BOOL_T present)
 {
     static INT_T last_mode = -1, last_interval = -1;
     static UINT32_T anchor, started, duration, manual_seen;
-    static BOOL_T manual_override;
+    static BOOL_T manual_override, schedule_entry_pending;
     static const UINT32_T intervals_min[] = {40u, 60u, 80u, 100u, 120u};
     UINT32_T now = (UINT32_T)tal_system_get_millisecond();
     UINT32_T motion = __atomic_exchange_n(&sg_uv_motion, 0u, __ATOMIC_ACQ_REL);
@@ -334,6 +334,8 @@ static VOID_T board_uv_poll(BOOL_T present)
     if (dp_get_uv_config(&mode, &interval) == OPRT_OK &&
         interval >= 0 && (UINT_T)interval < sizeof(intervals_min) / sizeof(intervals_min[0])) {
         if (mode != last_mode || (mode == 0 && interval != last_interval)) {
+            /* 定时配置变化后，用当前有效水位重启本轮，再从本轮起点计新间隔。 */
+            schedule_entry_pending = mode == 0 && present;
             anchor = now;
             duration = 0;
             manual_override = FALSE;
@@ -343,11 +345,21 @@ static VOID_T board_uv_poll(BOOL_T present)
         }
         last_mode = mode;
         last_interval = interval;
-        if (mode == 0 && water_uv_schedule_step(now, intervals_min[interval] * 60000u, &anchor)) {
-            /* 错过节点时只按最近一个节点计算，不补跑过去的周期。 */
-            cycle = TRUE;
-            sample = __atomic_load_n(&sg_uv_level, __ATOMIC_ACQUIRE);
-            started = anchor;
+        if (mode == 0) {
+            if (schedule_entry_pending && present) {
+                /* 若还没有本次在位的有效水位，等到第一帧再启动并开始计周期。 */
+                sample = __atomic_load_n(&sg_uv_level, __ATOMIC_ACQUIRE);
+                if (board_uv_sample_valid(sample, tank_epoch)) {
+                    schedule_entry_pending = FALSE;
+                    anchor = started = now;
+                    cycle = TRUE;
+                }
+            } else if (water_uv_schedule_step(now, intervals_min[interval] * 60000u, &anchor)) {
+                /* 错过节点时只按最近一个节点计算，不补跑过去的周期。 */
+                cycle = TRUE;
+                sample = __atomic_load_n(&sg_uv_level, __ATOMIC_ACQUIRE);
+                started = anchor;
+            }
         } else if (mode == 1 && board_uv_sample_valid(motion, tank_epoch)) {
             cycle = TRUE;
             sample = motion;
@@ -356,12 +368,14 @@ static VOID_T board_uv_poll(BOOL_T present)
     }
     if (manual != manual_seen) {
         manual_seen = manual;
+        schedule_entry_pending = FALSE;
         manual_override = TRUE;
         duration = 0;
         cycle = FALSE;
     }
     if (!present) {
-        /* 水仓不在位时立即关灯，但定时节点继续按原间隔推进。 */
+        /* 水仓不在位时立即关灯，并取消尚未启动的首轮。 */
+        schedule_entry_pending = FALSE;
         manual_override = FALSE;
         duration = 0;
     } else if (cycle) {
