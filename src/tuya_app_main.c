@@ -9,6 +9,7 @@
  *
  */
 
+#include "water_event_log.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -585,6 +586,7 @@ STATIC VOID_T user_main(VOID_T)
     TUYA_CALL_ERR_LOG(water_app_store_init());
     if (rt != OPRT_OK) return;
     TUYA_CALL_ERR_LOG(dp_process_init());
+    if (rt == OPRT_OK) (void)water_event_log("BOOT fw=%s reset=%d", USER_SW_VER, tal_system_get_reset_reason(NULL));
     if (rt == OPRT_OK) {
         TUYA_CALL_ERR_LOG(water_board_input_start()); /* HALL/雷达、水泵及饮水结算状态机 */
         TUYA_CALL_ERR_LOG(water_mc1081_start());      /* 独立采样线程，不放入 __soc_device_init */

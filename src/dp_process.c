@@ -12,6 +12,7 @@
 #include "water_stack_monitor.h"
 #include "tuya_ws_db.h"
 #include "water_app_store.h"
+#include "water_event_log.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -121,6 +122,7 @@ STATIC VOID_T settings_load(VOID_T)
 
 STATIC VOID_T settings_save(VOID_T)
 {
+    static BOOL_T kv_failed;
     if (!sg_settings_dirty) return;
     WATER_SETTINGS_RECORD_T record = { .version = WATER_SETTINGS_KV_VERSION };
     for (UINT_T i = 0; i < DP_COUNT; ++i) {
@@ -133,10 +135,14 @@ STATIC VOID_T settings_save(VOID_T)
     /* 不持有状态锁写 Flash；失败保留脏标记，供分发线程定时重试。 */
     OPERATE_RET rt = water_app_store_write(WATER_SETTINGS_KV_KEY, (CONST BYTE_T *)&record, sizeof(record));
     if (rt == OPRT_OK) {
+        if (kv_failed) (void)water_event_log("SETTINGS_KV rt=0");
+        kv_failed = FALSE;
         sg_settings_dirty = FALSE;
         TAL_PR_NOTICE("Water settings saved power=%d mode=%d",
                       sg_values[IDX_WATER_DP_SWITCH], sg_values[IDX_WATER_DP_WORK_MODE]);
     } else {
+        if (!kv_failed) (void)water_event_log("SETTINGS_KV rt=%d", rt);
+        kv_failed = TRUE;
         TAL_PR_WARN("Water settings KV save failed rt=%d; will retry", rt);
     }
 }
@@ -244,6 +250,7 @@ VOID_T dp_set_ota_active(BOOL_T active)
     UINT32_T previous = __atomic_exchange_n(&sg_ota_active, active ? 1u : 0u, __ATOMIC_ACQ_REL);
     if (previous == (UINT32_T)active) return;
     TAL_PR_NOTICE("APP DP OTA paused=%u", (UINT_T)active);
+    (void)water_event_log("OTA paused=%u", (UINT_T)active);
     if (!active) __atomic_store_n(&sg_ota_resync, 1u, __ATOMIC_RELEASE);
 }
 
@@ -284,6 +291,8 @@ OPERATE_RET dp_process_init(VOID_T)
     if (sg_dp_thread != NULL) return OPRT_OK;
     OPERATE_RET rt = tal_mutex_create_init(&sg_lock);
     if (rt != OPRT_OK) return rt;
+    OPERATE_RET log_rt = water_event_log_init();
+    if (log_rt != OPRT_OK) TAL_PR_WARN("DP199 init failed rt=%d", log_rt);
     settings_load();
     /* 覆盖历史固件保存的关机状态，DP1 仅保留兼容。 */
     sg_values[IDX_WATER_DP_SWITCH] = TRUE;
@@ -380,8 +389,15 @@ STATIC VOID_T publish_filter_reply(BOOL_T immediate)
     };
     OPERATE_RET rt = dp_debug_report_obj("filter-replace", DP_TX_FORCE, reply, 3);
     TAL_PR_NOTICE("FILTER replace reply DP3=%u DP109=0 DP110=false rt=%d", sg_filter_reply_days, rt);
-    if (rt != OPRT_OK) return;
+    static BOOL_T reply_failed;
+    if (rt != OPRT_OK) {
+        if (!reply_failed) (void)water_event_log("FILTER_REPLY rt=%d", rt);
+        reply_failed = TRUE;
+        return;
+    }
+    reply_failed = FALSE;
     sg_filter_reply_pending = FALSE;
+    (void)water_event_log("FILTER_REPLY dp3=%u dp109=0 dp110=0 rt=0", sg_filter_reply_days);
     if (tal_mutex_lock(sg_lock) == OPRT_OK) {
         sg_values[IDX_WATER_DP_FILTER_DAYS] = (INT_T)sg_filter_reply_days;
         sg_values[IDX_WATER_DP_FILTER_AGE] = 0;
@@ -441,6 +457,11 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
     if (settings_changed) {
         sg_settings_dirty = TRUE;
         settings_save();
+        for (i = 0; i < reply_count; ++i) {
+            INT_T idx = find_dp((WATER_DP_ID_E)reply[i].dpid);
+            if (idx >= 0 && sg_specs[idx].role == DP_SETTING)
+                (void)water_event_log("APP_SET dp=%u value=%d", (UINT_T)reply[i].dpid, sg_values[idx]);
+        }
     }
     if (report_filter_status) {
         sg_filter_reply_days = water_intake_filter_replace();
@@ -658,6 +679,7 @@ STATIC OPERATE_RET process_report(UINT_T i, INT_T value, BOOL_T telemetry)
     if (settings_changed) {
         sg_settings_dirty = TRUE;
         settings_save();
+        (void)water_event_log("LOCAL_SET dp=%u value=%d", (UINT_T)dp.dpid, value);
     }
     return dp_debug_report_obj(telemetry ? "telemetry" : "set",
                                telemetry ? DP_TX_NORMAL : DP_TX_FORCE, &dp, 1);
@@ -797,7 +819,7 @@ OPERATE_RET set_filter_age(INT_T value)
 STATIC VOID_T dp_dispatch_task(VOID_T *arg)
 {
     DP_MSG_T msg;
-    UINT32_T heap_log_ms = 0, low_sent = 0;
+    UINT32_T heap_log_ms = 0, low_sent = 0, low_logged = 0;
     (void)arg;
     for (;;) {
         if (water_app_store_resetting()) { tal_system_sleep(100); continue; }
@@ -853,6 +875,10 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
                 __atomic_store_n(&sg_ota_resync, 1u, __ATOMIC_RELEASE);
         }
         UINT32_T low = __atomic_load_n(&sg_low_water, __ATOMIC_ACQUIRE);
+        if (low && low != low_logged) {
+            low_logged = low;
+            (void)water_event_log("LOW_WATER active=%u", (UINT_T)(low == 2u));
+        }
         if (!get_mqc_conn_stat()) low_sent = 0;
         else if (!dp_reports_paused() && low && low_sent != low) {
             OPERATE_RET rt = dp_publish_fault_bits(WATER_FAULT_LOW_WATER, low == 2u ? WATER_FAULT_LOW_WATER : 0u);
@@ -861,6 +887,8 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
         }
         publish_filter_reply(FALSE);
         water_intake_report_poll();
+        /* 正常业务优先；日志发送复用已有 4 KB DP 任务。 */
+        water_event_log_poll();
         water_stack_monitor_poll("dp_dispatch");
         UINT32_T now = (UINT32_T)tal_system_get_millisecond();
         if (heap_log_ms == 0 || now - heap_log_ms >= 5000u) {

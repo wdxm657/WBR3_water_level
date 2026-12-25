@@ -25,6 +25,7 @@ typedef enum {
     WATER_DP_DND_END = 107,
     WATER_DP_FILTER_AGE = 109,
     WATER_DP_FILTER_REPLACE = 110,
+    WATER_DP_EVENT_LOG = 199, /* 只上报字符串，通过 water_event_log() 发送。 */
 } WATER_DP_ID_E;
 
 /* DP23 告警位图，位号按 JSON 中的 label 数组顺序排列。 */

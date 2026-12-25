@@ -1,3 +1,4 @@
+#include "water_event_log.h"
 #include "led_74hc595.h"
 #include "board_io.h"
 #include "dp_process.h"
@@ -176,6 +177,8 @@ static VOID_T led_595_status_task(VOID_T *arg)
             TAL_PR_NOTICE("NET_LED active=%u mqtt=%u target=%s", (UINT_T)active, (UINT_T)mqtt,
                           paired ? (mqtt ? "green-solid" : "green-blink") : "blue-blink");
             last_active = active;
+            (void)water_event_log("NET active=%u mqtt=%u led=%s", (UINT_T)active, (UINT_T)mqtt,
+                                  paired ? (mqtt ? "green-solid" : "green-blink") : "blue-blink");
             last_mqtt = mqtt;
         }
         UINT8_T lights = paired ? ((mqtt || blink_on) ? LED_595_G : 0u)

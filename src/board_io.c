@@ -1,4 +1,5 @@
 #include "board_io.h"
+#include "water_event_log.h"
 #include "water_intake.h"
 #include "water_daily.h"
 #include "water_output_policy.h"
@@ -83,13 +84,25 @@ OPERATE_RET water_board_motor_set(BOOL_T enable)
     return rt;
 }
 
-static OPERATE_RET board_uv_write(BOOL_T enable)
+static OPERATE_RET board_uv_write(BOOL_T enable, CONST CHAR_T **reason)
 {
-    BOOL_T removed;
-    if (enable && (water_board_hall_get(&removed) != OPRT_OK || removed)) return OPRT_RESOURCE_NOT_READY;
+    /* 串口手动开启和自动杀菌共用水仓联锁；手动调试额外记录拒绝原因。 */
+    if (!sg_uv_ready) {
+        if (reason) *reason = "uv_not_initialized";
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    if (enable) {
+        BOOL_T removed;
+        OPERATE_RET hall_rt = water_board_hall_get(&removed);
+        if (hall_rt != OPRT_OK || removed) {
+            if (reason) *reason = hall_rt != OPRT_OK ? "hall_unavailable" : "tank_removed";
+            return OPRT_RESOURCE_NOT_READY;
+        }
+    }
     OPERATE_RET rt = board_output_set(WATER_UV_CON_PIN, sg_uv_ready, enable, WATER_UV_OFF_LEVEL);
     /* 输出状态同步打印，方便上位机直接显示紫外灯当前状态。 */
     if (rt == OPRT_OK) __atomic_store_n(&sg_uv_enabled, enable, __ATOMIC_RELEASE);
+    if (reason && rt != OPRT_OK) *reason = "gpio_write";
     TAL_PR_NOTICE("UV_CON state=%u rt=%d", enable ? 1u : 0u, rt);
     return rt;
 }
@@ -97,8 +110,11 @@ static OPERATE_RET board_uv_write(BOOL_T enable)
 /* 串口手动控制取消当前自动周期，到下一个定时节点或雷达事件再接管。 */
 OPERATE_RET water_board_uv_set(BOOL_T enable)
 {
-    OPERATE_RET rt = board_uv_write(enable);
+    CONST CHAR_T *reason = "ok";
+    OPERATE_RET rt = board_uv_write(enable, &reason);
     if (rt == OPRT_OK) (void)__atomic_add_fetch(&sg_uv_manual_seq, 1u, __ATOMIC_RELEASE);
+    else TAL_PR_WARN("UV_MANUAL on=%u rt=%d reason=%s", (UINT_T)enable, rt, reason);
+    (void)water_event_log("UV_MANUAL on=%u rt=%d reason=%s", (UINT_T)enable, rt, reason);
     return rt;
 }
 
@@ -144,6 +160,7 @@ static VOID_T board_input_poll(TUYA_GPIO_NUM_E pin, CONST CHAR_T *name,
     if (rt != OPRT_OK) {
         if (!state->read_failed) {
             TAL_PR_ERR("%s PA%u read failed: %d", name, (unsigned)pin, rt);
+            (void)water_event_log("IO_FAIL name=%s rt=%d", name, rt);
         }
         state->read_failed = TRUE;
         state->have_level = FALSE;
@@ -212,6 +229,14 @@ static VOID_T water_pump_poll(WATER_PUMP_STATE_T *state, const BOARD_INPUT_STATE
     /* 按键和 APP 修改的是 configured。勿扰不会写 DP2，也不保存旧模式用于恢复。 */
     INT_T effective = water_effective_motion(configured == WATER_MODE_MOTION, temporary)
                       ? WATER_MODE_MOTION : WATER_MODE_CONTINUOUS;
+    static INT_T last_mode = -1, last_dnd = -1, last_config = -1;
+    if (ready && (effective != last_mode || temporary != last_dnd || configured != last_config)) {
+        last_mode = effective;
+        last_dnd = temporary;
+        last_config = configured;
+        (void)water_event_log("PUMP_MODE cfg=%d actual=%d dnd=%d start=%d end=%d",
+                              configured, effective, temporary, start, end);
+    }
     UINT32_T now_ms = (UINT32_T)tal_system_get_millisecond();
     BOOL_T target = water_pump_target(state, ready, effective, radar->have_level,
                                      radar->last_level == TUYA_GPIO_LEVEL_HIGH, now_ms);
@@ -226,6 +251,7 @@ static VOID_T water_pump_poll(WATER_PUMP_STATE_T *state, const BOARD_INPUT_STATE
     state->last_write_ms = now_ms;
     state->failed_target = target;
     state->write_failed = water_board_motor_set(target) != OPRT_OK;
+
 }
 #endif
 
@@ -313,6 +339,7 @@ static VOID_T board_uv_poll(BOOL_T present)
             manual_override = FALSE;
             motion = 0;
             TAL_PR_DEBUG("UV config mode=%d interval_min=%u", mode, intervals_min[interval]);
+            (void)water_event_log("UV_CONFIG mode=%d min=%u", mode, intervals_min[interval]);
         }
         last_mode = mode;
         last_interval = interval;
@@ -342,11 +369,18 @@ static VOID_T board_uv_poll(BOOL_T present)
         duration = board_uv_sample_valid(sample, tank_epoch) ?
                    water_daily_uv_ms((UINT16_T)((sample & UV_LEVEL_MASK) - 1u)) : 0u;
         TAL_PR_DEBUG("UV cycle mode=%d duration_ms=%u", last_mode, duration);
+        (void)water_event_log("UV_CYCLE mode=%d level=%d ms=%u", last_mode,
+                              board_uv_sample_valid(sample, tank_epoch) ? (INT_T)(sample & UV_LEVEL_MASK) - 1 : -1,
+                              duration);
     }
     if (duration && now - started >= duration) duration = 0;
     BOOL_T target = present && duration != 0;
     if (!manual_override && target != __atomic_load_n(&sg_uv_enabled, __ATOMIC_ACQUIRE)) {
-        (void)board_uv_write(target);
+        static BOOL_T failed;
+        OPERATE_RET rt = board_uv_write(target, NULL);
+        if (rt == OPRT_OK || !failed)
+            (void)water_event_log("UV_OUTPUT on=%u tank=%u rt=%d", (UINT_T)target, (UINT_T)present, rt);
+        failed = rt != OPRT_OK;
     }
 }
 
@@ -369,6 +403,12 @@ static VOID_T board_input_task(VOID_T *arg)
         BOOL_T present = hall.have_level && hall.last_level == TUYA_GPIO_LEVEL_LOW;
         if (was_present && !present) (void)__atomic_add_fetch(&sg_tank_epoch, 1u, __ATOMIC_RELEASE);
         was_present = present;
+        static INT_T last_tank = -1;
+        INT_T tank = hall.have_level ? (INT_T)present : -1;
+        if (tank != last_tank) {
+            last_tank = tank;
+            (void)water_event_log("TANK present=%d", tank);
+        }
         if (sg_radar_ready) board_input_poll(WATER_RADAR_O_PIN, "Radar O", &radar);
 #if !WATER_MOTOR_UART_DIRECT_DEBUG
         water_pump_poll(&pump, &radar);

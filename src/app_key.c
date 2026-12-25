@@ -9,6 +9,7 @@
  *
  */
 
+#include "water_event_log.h"
 #include "tkl_gpio.h"
 #include "tal_log.h"
 #include "tal_system.h"
@@ -82,6 +83,7 @@ STATIC VOID_T app_key_task(VOID_T *args)
             if (stable_pressed && raw && !long_fired && now - pressed_since >= LONG_PRESS_MS) {
                 long_fired = TRUE;
                 TAL_PR_NOTICE("K1 long press: unbind");
+                (void)water_event_log("K1_LONG action=unbind");
 #ifdef ENABLE_WIFI_SERVICE
                 OPERATE_RET rt = tuya_iot_wf_gw_unactive();
 #else

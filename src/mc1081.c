@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include "water_event_log.h"
 
 #include "mc1081.h"
 #include "mc1081_regs.h"
@@ -334,6 +335,7 @@ static VOID_T mc1081_task(VOID_T *arg)
         runtime_calibrated = TRUE;
         calibration_source = "kv";
     }
+    (void)water_event_log("CAL_LOAD source=%s", calibration_source);
     for (;;) {
         water_stack_monitor_poll("mc1081");
         /* 已有效结算的事件不因后续取桶或关机取消；队列满则在本线程保留并重试。 */
@@ -380,6 +382,9 @@ static VOID_T mc1081_task(VOID_T *arg)
         /* 正常启动只配置一次；初始化失败或通信/超时异常才重试。 */
         if (!sg_ready) {
             OPERATE_RET rt = water_mc1081_init();
+            static BOOL_T init_failed;
+            if (rt == OPRT_OK || !init_failed) (void)water_event_log("SENSOR_INIT rt=%d", rt);
+            init_failed = rt != OPRT_OK;
             if (rt != OPRT_OK) {
                 TAL_PR_ERR("MC1081 init failed addr=0x%02X SCL=3 SDA=4 rt=%d",
                            (unsigned)WATER_MC1081_ADDR, rt);
@@ -452,6 +457,10 @@ static VOID_T mc1081_task(VOID_T *arg)
             TAL_PR_NOTICE("MC1081 MQTT ready; defer DP10 report for %u ms",
                           (unsigned)WATER_LEVEL_DP_READY_DELAY_MS);
         }
+        static BOOL_T frame_failed;
+        if ((!level_valid) != frame_failed)
+            (void)water_event_log("SENSOR_FRAME valid=%u rt=%d", (UINT_T)level_valid, rt);
+        frame_failed = !level_valid;
         if (level_valid) {
             /* UART 标定命令只投递请求；实际采样、更新基准均在本任务串行完成。 */
             int calibration_request = water_level_take_calibration_request();
@@ -468,8 +477,11 @@ static VOID_T mc1081_task(VOID_T *arg)
                               (unsigned)(caps_ff[0] / 1000u), (unsigned)(caps_ff[0] % 1000u),
                               (unsigned)(caps_ff[1] / 1000u), (unsigned)(caps_ff[1] % 1000u),
                               (unsigned)(caps_ff[2] / 1000u), (unsigned)(caps_ff[2] % 1000u));
+                    (void)water_event_log("CAL_MANUAL point=%s saved=%u ff=%u,%u,%u",
+                                          name, (UINT_T)saved, caps_ff[0], caps_ff[1], caps_ff[2]);
                 } else {
                     TAL_PR_WARN("MC1081 calibration rejected point=%s: invalid span", name);
+                    (void)water_event_log("CAL_MANUAL point=%s invalid_span=1", name);
                 }
             }
             unsigned level = water_level_update(caps_ff);
@@ -479,17 +491,19 @@ static VOID_T mc1081_task(VOID_T *arg)
             if (tank_place_pending && now_ms - tank_placed_ms >= WATER_TANK_SETTLE_MS) {
                 /* 使用本帧算法结果，而非 DP10 的 30 帧上报均值。 */
                 tank_place_pending = FALSE;
-                if (level > 8000u && water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
+                if (level > 9500u && water_level_apply_calibration(caps_ff, WATER_LEVEL_CAL_FULL)) {
                     intake_base.valid = false;
                     runtime_calibrated = TRUE;
                     BOOL_T saved = water_level_calibration_store_save();
                     calibration_source = saved ? "kv" : "runtime";
                     TAL_PR_NOTICE("HALL auto full calibration applied level=%u.%02u persist=%s",
                                   level / 100u, level % 100u, saved ? "kv" : "failed");
+                    (void)water_event_log("CAL_AUTO applied=1 level=%u saved=%u", level, (UINT_T)saved);
                     /* 新标定后的首个基准必须使用新标定下的有效值。 */
                     level = water_level_update(caps_ff);
                     snprintf(level_text, sizeof(level_text), "%u.%02u", level / 100u, level % 100u);
                 } else {
+                    (void)water_event_log("CAL_AUTO applied=0 level=%u", level);
                     TAL_PR_NOTICE("HALL auto full calibration unchanged level=%u.%02u",
                                   level / 100u, level % 100u);
                 }
@@ -508,6 +522,8 @@ static VOID_T mc1081_task(VOID_T *arg)
                                   new_settlement && (ticket & WATER_INTAKE_RADAR_EVENT));
             if (new_settlement) {
                 published_level_ticket = ticket;
+                (void)water_event_log("LEVEL_SAMPLE ticket=%u kind=%u level=%u clock=%u",
+                                      ticket, kind, level, (UINT_T)clock_ok);
                 water_intake_report_level((UINT16_T)level);
             }
             if (settled_frame && ticket != consumed_ticket && !pending_qml && clock_ok) {
