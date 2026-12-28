@@ -4,15 +4,15 @@
 uint32_t water_daily_sum(const WATER_DAILY_T *state)
 {
     uint32_t sum = 0;
-    for (uint32_t i = 0; i < state->count; ++i) sum += state->history[i].qml;
+    for (uint32_t i = 0; i < state->count; ++i) sum += state->history[i].ml;
     return sum;
 }
 
-uint32_t water_daily_days(const WATER_DAILY_T *state, uint32_t qml)
+uint32_t water_daily_days(const WATER_DAILY_T *state, uint32_t ml)
 {
     uint32_t sum = water_daily_sum(state);
     /* 直接用平均值的分子/分母相除，不使用 DP103 舍入后的整数。 */
-    return sum ? qml * state->count / sum : 0;
+    return sum ? ml * state->count / sum : 0;
 }
 
 uint32_t water_daily_next_date(uint32_t day)
@@ -26,36 +26,36 @@ uint32_t water_daily_next_date(uint32_t day)
     return month < 12 ? year * 10000u + (month + 1u) * 100u + 1u : (year + 1u) * 10000u + 101u;
 }
 
-void water_daily_close(WATER_DAILY_T *state, uint32_t closed_day, uint32_t total_qml,
+void water_daily_close(WATER_DAILY_T *state, uint32_t closed_day, uint32_t total_ml,
                        uint32_t alarm_day)
 {
     /* 滤芯消耗计入所有饮水日，低于 50 mL 只不纳入平均。 */
-    uint32_t used = total_qml > state->filter_start_qml ? total_qml - state->filter_start_qml : 0;
-    state->filter_start_qml = 0;
-    state->filter_used_qml += used;
-    if (state->filter_used_qml > WATER_FILTER_CAP_QML) state->filter_used_qml = WATER_FILTER_CAP_QML;
-    if (total_qml >= WATER_DAILY_MIN_QML) {
+    uint32_t used = total_ml > state->filter_start_ml ? total_ml - state->filter_start_ml : 0;
+    state->filter_start_ml = 0;
+    state->filter_used_ml += used;
+    if (state->filter_used_ml > WATER_FILTER_CAP_ML) state->filter_used_ml = WATER_FILTER_CAP_ML;
+    if (total_ml >= WATER_DAILY_MIN_ML) {
         if (state->count == WATER_DAILY_WINDOW) {
             memmove(state->history, state->history + 1, sizeof(state->history[0]) * (WATER_DAILY_WINDOW - 1));
             --state->count;
         }
-        state->history[state->count++] = (WATER_DAILY_ENTRY_T){closed_day, total_qml};
+        state->history[state->count++] = (WATER_DAILY_ENTRY_T){closed_day, total_ml};
     }
     state->alarm_day = alarm_day;
     state->alarm = 0;
     /* 第 7 笔有效日结即开始比较；整型交叉相乘保留严格 0.8 / 1.2 边界。 */
     if (state->count == WATER_DAILY_WINDOW && water_daily_next_date(closed_day) == alarm_day) {
-        uint32_t sample = total_qml * state->count * 5u;
+        uint32_t sample = total_ml * state->count * 5u;
         uint32_t sum = water_daily_sum(state);
         if (sample > sum * 6u) state->alarm = WATER_DAILY_HIGH;
         else if (sample < sum * 4u) state->alarm = WATER_DAILY_LOW;
     }
 }
 
-void water_daily_replace(WATER_DAILY_T *state, uint32_t today_qml)
+void water_daily_replace(WATER_DAILY_T *state, uint32_t today_ml)
 {
-    state->filter_used_qml = 0;
-    state->filter_start_qml = today_qml;
+    state->filter_used_ml = 0;
+    state->filter_start_ml = today_ml;
     state->filter_reset = 1;
 }
 

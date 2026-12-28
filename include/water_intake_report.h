@@ -4,8 +4,8 @@
 
 /* 采样线程只获取时间和入队，DP 线程独占统计 KV 和网络上报。 */
 BOOL_T water_intake_clock(UINT32_T *day, UINT32_T *stamp);
-OPERATE_RET water_intake_submit(UINT16_T qml, UINT32_T day, UINT32_T stamp);
-VOID_T water_intake_report_add(UINT16_T qml, UINT32_T day, UINT32_T stamp);
+OPERATE_RET water_intake_submit(UINT16_T ml, UINT32_T day, UINT32_T stamp);
+VOID_T water_intake_report_add(UINT16_T ml, UINT32_T day, UINT32_T stamp);
 VOID_T water_intake_report_poll(VOID_T);
 /* 有效结算帧只更新最新水位邮箱；滤芯更换在 DP 线程处理。 */
 VOID_T water_intake_report_level(UINT16_T level);

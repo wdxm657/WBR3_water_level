@@ -6,7 +6,6 @@
 int main(void)
 {
     WATER_INTAKE_GATE_T g = {0};
-    WATER_INTAKE_BASELINE_T b = {0};
     uint32_t ack = 0;
     water_intake_gate_step(&g, true, false, 0, ack);
     water_intake_gate_step(&g, true, false, 9999, ack);
@@ -14,7 +13,6 @@ int main(void)
     water_intake_gate_step(&g, true, false, 10000, ack);
     ack = g.ticket;
     assert((ack & 3u) == WATER_INTAKE_BASE);
-    assert(water_intake_eval(&b, WATER_INTAKE_BASE, 8000) == 0);
     water_intake_gate_step(&g, true, false, 10001, ack);
     water_intake_gate_step(&g, true, true, 11000, ack);
     water_intake_gate_step(&g, true, false, 12000, ack);
@@ -24,22 +22,22 @@ int main(void)
     assert((g.ticket & 3u) == WATER_INTAKE_IDLE);
     water_intake_gate_step(&g, true, false, 32000, ack);
     assert((g.ticket & 3u) == WATER_INTAKE_DRINK);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 7860) == 140);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 7780) == 80);
     water_intake_gate_step(&g, false, false, 32001, ack);
     assert((g.ticket & 3u) == WATER_INTAKE_IDLE);
     water_intake_gate_step(&g, true, false, 33000, ack);
     water_intake_gate_step(&g, true, false, 43000, ack);
     assert((g.ticket & 3u) == WATER_INTAKE_BASE);
-    assert(water_intake_eval(&b, WATER_INTAKE_BASE, 6000) == 0);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 6400) == 0 && b.level == 6000);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 6401) == 0 && b.level == 6401);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 6382) == 0 && b.level == 6401);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 6381) == 20);
-    assert(water_intake_eval(&b, WATER_INTAKE_BASE, 9500) == 0);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 1499) == 0 && b.level == 1499);
-    assert(water_intake_eval(&b, WATER_INTAKE_BASE, 9500) == 0);
-    assert(water_intake_eval(&b, WATER_INTAKE_DRINK, 1500) == 8000);
+    /* 静置期间从约 81.81% 降到 74.17%，只比较本轮 74.17% → 74.08%。 */
+    assert(water_intake_eval(7417, 7408) == 1);
+    assert(water_intake_eval(8000, 7860) == 28);
+    assert(water_intake_eval(7860, 7780) == 16);
+    assert(water_intake_eval(8000, 7976) == 4);
+    assert(water_intake_eval(8000, 7996) == 0);
+    assert(water_intake_eval(8000, 7995) == 1);
+    assert(water_intake_eval(8000, 7975) == 5);
+    assert(water_intake_eval(7400, 7600) == 0);
+    assert(water_intake_eval(WATER_INTAKE_NO_LEVEL, 7400) == 0);
+    assert(water_intake_eval(10000, 0) == 2000);
     puts("water intake checks passed");
     return 0;
 }

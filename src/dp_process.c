@@ -169,7 +169,7 @@ typedef struct {
         struct { UINT_T count; DP_RX_ITEM_T items[DP_COUNT]; } obj;
         struct { UINT_T len; UINT8_T id; BOOL_T has_data; UINT8_T bytes[RAW_PREVIEW_MAX]; } raw;
         struct { UINT_T count; UINT8_T ids[DP_COUNT]; } query;
-        struct { UINT16_T qml; UINT32_T day, stamp; } intake;
+        struct { UINT16_T ml; UINT32_T day, stamp; } intake;
     } data;
 } DP_MSG_T;
 
@@ -185,11 +185,11 @@ STATIC OPERATE_RET dp_enqueue(DP_MSG_T *msg)
 }
 
 /* 单笔结算入队；队列满时调用者保留结算基准并重试。 */
-OPERATE_RET water_intake_submit(UINT16_T qml, UINT32_T day, UINT32_T stamp)
+OPERATE_RET water_intake_submit(UINT16_T ml, UINT32_T day, UINT32_T stamp)
 {
-    if (qml == 0 || qml > WATER_INTAKE_MAX_QML || day == 0 || stamp == 0) return OPRT_INVALID_PARM;
+    if (ml == 0 || ml > WATER_INTAKE_MAX_ML || day == 0 || stamp == 0) return OPRT_INVALID_PARM;
     DP_MSG_T msg = { .type = DP_MSG_INTAKE };
-    msg.data.intake.qml = qml;
+    msg.data.intake.ml = ml;
     msg.data.intake.day = day;
     msg.data.intake.stamp = stamp;
     return dp_enqueue(&msg);
@@ -434,6 +434,12 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
             !decode_dp(&sg_specs[idx], &dp, &value)) {
             TAL_PR_WARN("rejected water DP: %u, type: %u", (UINT_T)dp.dpid, (UINT_T)dp.type);
             continue;
+        }
+        /* 记录 APP 下发的有效勿扰时间，重复设置同一时间也打印。 */
+        if (idx == IDX_WATER_DP_DND_START || idx == IDX_WATER_DP_DND_END) {
+            TAL_PR_DEBUG("DND RX dp=%u %s=%02d:%02d raw=%d min", (UINT_T)dp.dpid,
+                         idx == IDX_WATER_DP_DND_START ? "start" : "end",
+                         value / 60, value % 60, value);
         }
         if (idx == IDX_WATER_DP_SWITCH) {
             /* 忽略旧客户端的关机命令，仍回报开机。 */
@@ -852,7 +858,7 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
                 log_report_error(publish_state(NULL, 0, FALSE));
                 break;
             case DP_MSG_INTAKE:
-                water_intake_report_add(msg.data.intake.qml, msg.data.intake.day, msg.data.intake.stamp);
+                water_intake_report_add(msg.data.intake.ml, msg.data.intake.day, msg.data.intake.stamp);
                 break;
             case DP_MSG_TOGGLE_MODE: {
                 INT_T mode;

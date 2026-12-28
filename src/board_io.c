@@ -14,7 +14,7 @@
 
 #define WATER_INPUT_POLL_MS 50
 #define WATER_INPUT_STATUS_LOG_MS 1000u
-#define WATER_RADAR_STOP_DELAY_MS 10000u
+#define WATER_RADAR_STOP_DELAY_MS 30000u /* 感应出水停泵延时，与饮水量采样的 10 秒独立。 */
 #define WATER_MOTOR_RETRY_MS 1000u
 
 /* 分别记录初始化结果，某个 IO 失败不影响其他 IO 的使用。 */
@@ -257,6 +257,30 @@ static VOID_T water_pump_poll(WATER_PUMP_STATE_T *state, const BOARD_INPUT_STATE
 
 /* 只在 IO 线程写票据/世代，只在采样线程写确认。 */
 static UINT32_T sg_intake_ticket, sg_intake_epoch, sg_intake_ack, sg_tank_epoch;
+/* 两个原子快照分别保存低电平采样和事件起点；低 14 位为水位 + 1。 */
+#define INTAKE_LEVEL_BITS 14u
+#define INTAKE_LEVEL_MASK ((1u << INTAKE_LEVEL_BITS) - 1u)
+static UINT32_T sg_intake_sample, sg_intake_start;
+
+VOID_T water_board_intake_invalidate(VOID_T)
+{
+    (void)__atomic_add_fetch(&sg_intake_epoch, 1u, __ATOMIC_ACQ_REL);
+}
+
+VOID_T water_board_intake_sample(UINT16_T level, UINT32_T epoch)
+{
+    UINT32_T sample = level <= 10000u ? (epoch << INTAKE_LEVEL_BITS) | (level + 1u) : 0u;
+    __atomic_store_n(&sg_intake_sample, sample, __ATOMIC_RELEASE);
+}
+
+UINT16_T water_board_intake_before(UINT32_T ticket, UINT32_T epoch)
+{
+    UINT32_T start = __atomic_load_n(&sg_intake_start, __ATOMIC_ACQUIRE);
+    if (!(ticket & WATER_INTAKE_RADAR_EVENT) || ticket != water_board_intake_ticket() ||
+        epoch != water_board_intake_epoch() || (start & ~INTAKE_LEVEL_MASK) != (epoch << INTAKE_LEVEL_BITS) ||
+        !(start & INTAKE_LEVEL_MASK)) return WATER_INTAKE_NO_LEVEL;
+    return (UINT16_T)((start & INTAKE_LEVEL_MASK) - 1u);
+}
 
 UINT32_T water_board_tank_epoch(VOID_T)
 {
@@ -293,11 +317,17 @@ static VOID_T board_intake_poll(WATER_INTAKE_GATE_T *gate, const BOARD_INPUT_STA
     BOOL_T enabled = hall->have_level && hall->last_level == TUYA_GPIO_LEVEL_LOW && radar->have_level;
     BOOL_T invalidate = gate->enabled && !enabled;
     UINT32_T prev = gate->ticket;
-    water_intake_gate_step(gate, enabled, radar->last_level == TUYA_GPIO_LEVEL_HIGH,
-                           (UINT32_T)tal_system_get_millisecond(),
-                           __atomic_load_n(&sg_intake_ack, __ATOMIC_ACQUIRE));
+    UINT32_T ack = __atomic_load_n(&sg_intake_ack, __ATOMIC_ACQUIRE);
+    BOOL_T high = radar->last_level == TUYA_GPIO_LEVEL_HIGH;
+    /* 低不足 10 秒再升高仍属同一轮。既有票据时再升高，开始下一轮。 */
+    BOOL_T new_motion = enabled && high && (!gate->motion || (prev & WATER_INTAKE_KIND_MASK));
+    water_intake_gate_step(gate, enabled, high, (UINT32_T)tal_system_get_millisecond(), ack);
+    if (invalidate) water_board_intake_invalidate();
     if (prev != gate->ticket) __atomic_store_n(&sg_intake_ticket, gate->ticket, __ATOMIC_RELEASE);
-    if (invalidate) (void)__atomic_add_fetch(&sg_intake_epoch, 1u, __ATOMIC_RELEASE);
+    if (new_motion) {
+        UINT32_T sample = __atomic_load_n(&sg_intake_sample, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&sg_intake_start, sample, __ATOMIC_RELEASE);
+    }
     if (prev != gate->ticket && (gate->ticket & WATER_INTAKE_KIND_MASK)) {
         TAL_PR_DEBUG("INTAKE ready kind=%u ticket=%u", gate->ticket & WATER_INTAKE_KIND_MASK, gate->ticket);
     }

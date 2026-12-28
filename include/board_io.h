@@ -38,6 +38,10 @@ OPERATE_RET water_board_io_get_status(BOOL_T *hall, BOOL_T *radar, BOOL_T *motor
 /* 结算票据由 IO 任务发布，采样任务确认；失效世代变化时丢弃旧基准。 */
 UINT32_T water_board_tank_epoch(VOID_T);
 UINT32_T water_board_intake_epoch(VOID_T);
+/* 标定会让标定前的水位和已锁定的饮水基线同时失效。 */
+VOID_T water_board_intake_invalidate(VOID_T);
+VOID_T water_board_intake_sample(UINT16_T level, UINT32_T epoch);
+UINT16_T water_board_intake_before(UINT32_T ticket, UINT32_T epoch);
 UINT32_T water_board_intake_ticket(VOID_T);
 VOID_T water_board_intake_ack(UINT32_T ticket);
 BOOL_T water_board_intake_allowed(VOID_T);

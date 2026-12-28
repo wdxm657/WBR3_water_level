@@ -40,22 +40,10 @@ void water_intake_gate_step(WATER_INTAKE_GATE_T *gate, bool enabled, bool radar_
     }
 }
 
-uint16_t water_intake_eval(WATER_INTAKE_BASELINE_T *baseline, unsigned kind, uint16_t level)
+uint16_t water_intake_eval(uint16_t before, uint16_t after)
 {
-    if (kind == WATER_INTAKE_IDLE || level > 10000u) return 0;
-    if (!baseline->valid || kind == WATER_INTAKE_BASE) {
-        baseline->valid = true;
-        baseline->level = level;
-        return 0;
-    }
-    /* 液位上涨严格超过 100 mL 才认定为直接补水。 */
-    if (level > baseline->level) {
-        if (level - baseline->level > 400) baseline->level = level;
-        return 0;
-    }
-    uint16_t drop = baseline->level - level;
-    /* 门限内不移动基准；异常大幅下降只重建基准，不截断也不拆单。 */
-    if (drop == 0u || drop < WATER_INTAKE_NOISE_LEVEL) return 0;
-    baseline->level = level;
-    return drop <= WATER_INTAKE_MAX_QML ? drop : 0;
+    if (before > 10000u || after >= before) return 0;
+    uint32_t ml = water_level_to_ml(before - after);
+    /* 本次下降直接换算为整数毫升，不设额外最小量门限。 */
+    return ml <= WATER_INTAKE_MAX_ML ? (uint16_t)ml : 0;
 }
