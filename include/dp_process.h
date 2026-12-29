@@ -24,6 +24,7 @@ typedef enum {
     WATER_DP_DND_START = 106,
     WATER_DP_DND_END = 107,
     WATER_DP_FILTER_AGE = 109,
+    WATER_DP_WEIGHT_CALIBRATE = 108,
     WATER_DP_FILTER_REPLACE = 110,
     WATER_DP_EVENT_LOG = 199, /* 只上报字符串，通过 water_event_log() 发送。 */
 } WATER_DP_ID_E;

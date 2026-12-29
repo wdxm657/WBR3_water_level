@@ -196,14 +196,17 @@ VOID_T water_intake_report_add(UINT16_T ml, UINT32_T day, UINT32_T stamp)
     UINT32_T today_ml = sg_record.total_ml;
     UINT32_T delta = today_ml - prev_ml;
     sg_dirty = TRUE;
-    if (delta != 0u) {
+    /* 累计跨过多轮时可能超过 DP22 单条上限，拆分事件但当日只累计一次。 */
+    for (UINT32_T remaining = delta; remaining != 0u;) {
+        UINT32_T chunk = remaining > WATER_INTAKE_MAX_ML ? WATER_INTAKE_MAX_ML : remaining;
+        remaining -= chunk;
         if (sg_record.count == INTAKE_CAPACITY) {
             TAL_PR_WARN("INTAKE outbox full; drop oldest DP22 day=%u ml=%u",
                         sg_record.events[0].day, sg_record.events[0].ml);
             (void)water_event_log("INTAKE_DROP day=%u ml=%u", sg_record.events[0].day, sg_record.events[0].ml);
             remove_event(0);
         }
-        sg_record.events[sg_record.count++] = (INTAKE_EVENT_T){ day, stamp, delta };
+        sg_record.events[sg_record.count++] = (INTAKE_EVENT_T){ day, stamp, chunk };
         sg_today_dirty = TRUE;
     }
     TAL_PR_NOTICE("INTAKE settle day=%u ml=%u DP22=%u DP101=%u pending=%u",

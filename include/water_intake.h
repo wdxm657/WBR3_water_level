@@ -5,7 +5,7 @@
 
 /* 每下降 1 个百分点对应的毫升数；未来改变容量只改这一项。 */
 #ifndef WATER_ML_PER_PERCENT
-#define WATER_ML_PER_PERCENT 25u
+#define WATER_ML_PER_PERCENT 18u
 #endif
 /* 水位原始单位为 0.01 个百分点；容量采用整数 mL，向下取整。 */
 #define WATER_LEVEL_UNITS_PER_PERCENT 100u
@@ -30,5 +30,21 @@ typedef struct {
 #define WATER_INTAKE_NO_LEVEL UINT16_MAX
 void water_intake_gate_step(WATER_INTAKE_GATE_T *gate, bool enabled, bool radar_high,
                             uint32_t now, uint32_t ack);
-uint16_t water_intake_eval(uint16_t before, uint16_t after);
+#define WATER_INTAKE_REFILL_ML 100u
+
+typedef enum {
+    WATER_SEGMENT_WAIT, WATER_SEGMENT_FIRST, WATER_SEGMENT_RESET,
+    WATER_SEGMENT_REFILL, WATER_SEGMENT_TRACK
+} WATER_INTAKE_SEGMENT_RESULT_E;
+
+typedef struct {
+    uint32_t day, epoch;
+    uint16_t base, last, counted_ml;
+    bool valid;
+} WATER_INTAKE_SEGMENT_T;
+
+/* 每次有效结算更新段状态，返回本笔应增加的整数毫升。 */
+uint16_t water_intake_segment_step(WATER_INTAKE_SEGMENT_T *segment, uint32_t day,
+                                   uint32_t epoch, bool radar, uint16_t before,
+                                   uint16_t level, WATER_INTAKE_SEGMENT_RESULT_E *result);
 #endif

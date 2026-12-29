@@ -327,6 +327,8 @@ static VOID_T mc1081_task(VOID_T *arg)
     UINT32_T consumed_ticket = 0, published_level_ticket = 0, tank_epoch = 0;
     UINT32_T pending_day = 0, pending_stamp = 0;
     UINT16_T pending_ml = 0;
+    /* 运行期间保留本段基准；重启后由新雷达窗口开段，当日累计仍从 KV 恢复。 */
+    WATER_INTAKE_SEGMENT_T segment = {0};
     BOOL_T sampling = FALSE;
     (void)arg;
     /* TuyaOS DB 已在 app 主流程中初始化；先恢复 KV，再开始计算/打印水位。 */
@@ -460,13 +462,23 @@ static VOID_T mc1081_task(VOID_T *arg)
         frame_failed = !level_valid;
         if (!level_valid) water_board_intake_sample(WATER_INTAKE_NO_LEVEL, epoch);
         if (level_valid) {
-            /* UART 标定命令只投递请求；实际采样、更新基准均在本任务串行完成。 */
+            /* UART 和 DP108 共用标定请求；实际采样和更新基准均在本任务串行完成。 */
             int calibration_request = water_level_take_calibration_request();
             if (calibration_request == WATER_LEVEL_CAL_EMPTY || calibration_request == WATER_LEVEL_CAL_FULL) {
                 WATER_LEVEL_CAL_POINT_E point = (WATER_LEVEL_CAL_POINT_E)calibration_request;
                 const char *name = point == WATER_LEVEL_CAL_EMPTY ? "EMPTY" : "FULL";
                 if (water_level_apply_calibration(caps_ff, point)) {
-                    water_board_intake_invalidate();
+                    UINT32_T new_epoch = water_board_intake_invalidate();
+                    if (point == WATER_LEVEL_CAL_FULL) {
+                        UINT32_T cal_day = 0, cal_stamp;
+                        if (!water_intake_clock(&cal_day, &cal_stamp)) cal_day = 0;
+                        /* 满杯采集成功后立即以 100% 开段；不改 DP101 或已入队饮水事件。 */
+                        segment = (WATER_INTAKE_SEGMENT_T){ .day = cal_day, .epoch = new_epoch,
+                            .base = 10000u, .last = 10000u, .valid = true };
+                        tank_place_pending = FALSE;
+                        TAL_PR_NOTICE("INTAKE full calibration base=10000 day=%u", cal_day);
+                        (void)water_event_log("INTAKE_BASE reason=full_cal base=10000 day=%u", cal_day);
+                    }
                     runtime_calibrated = TRUE;
                     BOOL_T saved = water_level_calibration_store_save();
                     calibration_source = saved ? "kv" : "runtime";
@@ -528,13 +540,19 @@ static VOID_T mc1081_task(VOID_T *arg)
             }
             if (settled_frame && ticket != consumed_ticket && (!pending_ml || !clock_ok)) {
                 UINT16_T before = water_board_intake_before(ticket, epoch);
-                UINT16_T ml = clock_ok ? water_intake_eval(before, (UINT16_T)level) : 0u;
+                BOOL_T radar_event = (ticket & WATER_INTAKE_RADAR_EVENT) != 0u;
+                WATER_INTAKE_SEGMENT_RESULT_E result = WATER_SEGMENT_WAIT;
+                UINT16_T ml = clock_ok ? water_intake_segment_step(&segment, day, epoch,
+                    radar_event, before, (UINT16_T)level, &result) : 0u;
                 INT_T prev = before == WATER_INTAKE_NO_LEVEL ? -1 : (INT_T)before;
-                TAL_PR_DEBUG("INTAKE sample ticket=%u kind=%u prev=%d level=%u ml=%u",
-                             ticket, kind, prev, level, (UINT_T)ml);
-                if (ticket & WATER_INTAKE_RADAR_EVENT)
-                    (void)water_event_log("INTAKE_WINDOW ticket=%u prev=%d level=%u ml=%u clock=%u",
-                                          ticket, prev, level, (UINT_T)ml, (UINT_T)clock_ok);
+                INT_T base = segment.valid ? (INT_T)segment.base : -1;
+                TAL_PR_DEBUG("INTAKE sample ticket=%u kind=%u prev=%d base=%d level=%u used=%u ml=%u seg=%u",
+                             ticket, kind, prev, base, level, (UINT_T)segment.counted_ml,
+                             (UINT_T)ml, (UINT_T)result);
+                if (radar_event || result == WATER_SEGMENT_RESET)
+                    (void)water_event_log("INTAKE_WINDOW ticket=%u base=%d level=%u used=%u ml=%u seg=%u clock=%u",
+                                          ticket, base, level, (UINT_T)segment.counted_ml,
+                                          (UINT_T)ml, (UINT_T)result, (UINT_T)clock_ok);
                 if (ml && water_intake_submit(ml, day, stamp) != OPRT_OK) {
                     pending_ml = ml;
                     pending_day = day;

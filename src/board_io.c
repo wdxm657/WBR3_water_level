@@ -266,9 +266,9 @@ static UINT32_T sg_intake_ticket, sg_intake_epoch, sg_intake_ack, sg_tank_epoch;
 #define INTAKE_LEVEL_MASK ((1u << INTAKE_LEVEL_BITS) - 1u)
 static UINT32_T sg_intake_sample, sg_intake_start;
 
-VOID_T water_board_intake_invalidate(VOID_T)
+UINT32_T water_board_intake_invalidate(VOID_T)
 {
-    (void)__atomic_add_fetch(&sg_intake_epoch, 1u, __ATOMIC_ACQ_REL);
+    return __atomic_add_fetch(&sg_intake_epoch, 1u, __ATOMIC_ACQ_REL);
 }
 
 VOID_T water_board_intake_sample(UINT16_T level, UINT32_T epoch)

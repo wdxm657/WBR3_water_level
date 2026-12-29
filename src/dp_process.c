@@ -13,6 +13,8 @@
 #include "tuya_ws_db.h"
 #include "water_app_store.h"
 #include "water_event_log.h"
+#include "water_level_algorithm.h"
+#include "mc1081.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -45,6 +47,7 @@ typedef struct {
     X(WATER_DP_UV_INTERVAL,  PROP_ENUM,   DP_SETTING,   4) \
     X(WATER_DP_DND_START,    PROP_VALUE,  DP_SETTING,   1440) \
     X(WATER_DP_DND_END,      PROP_VALUE,  DP_SETTING,   1439) \
+    X(WATER_DP_WEIGHT_CALIBRATE, PROP_BOOL, DP_ACTION, 1) \
     X(WATER_DP_FILTER_AGE,   PROP_VALUE,  DP_TELEMETRY, 366) \
     X(WATER_DP_FILTER_REPLACE, PROP_BOOL, DP_ACTION,   1)
 
@@ -187,7 +190,7 @@ STATIC OPERATE_RET dp_enqueue(DP_MSG_T *msg)
 /* 单笔结算入队；队列满时调用者保留结算基准并重试。 */
 OPERATE_RET water_intake_submit(UINT16_T ml, UINT32_T day, UINT32_T stamp)
 {
-    if (ml == 0 || ml > WATER_INTAKE_MAX_ML || day == 0 || stamp == 0) return OPRT_INVALID_PARM;
+    if (ml == 0 || ml > water_level_to_ml(10000u) || day == 0 || stamp == 0) return OPRT_INVALID_PARM;
     DP_MSG_T msg = { .type = DP_MSG_INTAKE };
     msg.data.intake.ml = ml;
     msg.data.intake.day = day;
@@ -444,6 +447,17 @@ STATIC VOID_T process_obj(CONST DP_RX_ITEM_T *items, UINT_T count)
         if (idx == IDX_WATER_DP_SWITCH) {
             /* 忽略旧客户端的关机命令，仍回报开机。 */
             sg_values[idx] = TRUE;
+        } else if (idx == IDX_WATER_DP_WEIGHT_CALIBRATE) {
+            /* DP108 是瞬时按钮；和串口 WATER_LEVEL_FULL_PF 一样只提交采样请求。 */
+            if (value) {
+                BOOL_T queued = FALSE;
+#if WATER_MC1081_ENABLE
+                queued = water_level_request_calibration(WATER_LEVEL_CAL_FULL);
+#endif
+                TAL_PR_NOTICE("CAL DP108 queued=%u", (UINT_T)queued);
+                (void)water_event_log("CAL_REQUEST dp=108 queued=%u", (UINT_T)queued);
+            }
+            sg_values[idx] = FALSE;
         } else if (idx == IDX_WATER_DP_FILTER_REPLACE) {
             /* DP110 是瞬时触发按钮，true 更换滤芯，按钮回报 false。 */
             report_filter_status |= value != 0;

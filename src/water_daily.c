@@ -43,12 +43,12 @@ void water_daily_close(WATER_DAILY_T *state, uint32_t closed_day, uint32_t total
     }
     state->alarm_day = alarm_day;
     state->alarm = 0;
-    /* 第 7 笔有效日结即开始比较；整型交叉相乘保留严格 0.8 / 1.2 边界。 */
+    /* 第 7 笔有效日结即开始比较；整型交叉相乘保留严格 0.6 / 1.4 边界。 */
     if (state->count == WATER_DAILY_WINDOW && water_daily_next_date(closed_day) == alarm_day) {
         uint32_t sample = total_ml * state->count * 5u;
         uint32_t sum = water_daily_sum(state);
-        if (sample > sum * 6u) state->alarm = WATER_DAILY_HIGH;
-        else if (sample < sum * 4u) state->alarm = WATER_DAILY_LOW;
+        if (sample > sum * 7u) state->alarm = WATER_DAILY_HIGH;
+        else if (sample < sum * 3u) state->alarm = WATER_DAILY_LOW;
     }
 }
 
