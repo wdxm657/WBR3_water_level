@@ -176,6 +176,10 @@ static VOID_T board_input_poll(TUYA_GPIO_NUM_E pin, CONST CHAR_T *name,
                       level == TUYA_GPIO_LEVEL_HIGH ? 1 : 0);
         state->last_log_ms = now_ms;
     }
+    /* 仅在雷达有效电平翻转时入队；首次读值和读错恢复只建立基准。 */
+    if (pin == WATER_RADAR_O_PIN && state->have_level && level != state->last_level) {
+        (void)water_event_log("RADAR_TARGET state=%s", level == TUYA_GPIO_LEVEL_HIGH ? "start" : "end");
+    }
     state->last_level = level;
     state->have_level = TRUE;
 }

@@ -11,7 +11,6 @@
 #include <string.h>
 
 #define WATER_EVENT_QUEUE_DEPTH 24u
-#define WATER_EVENT_SEND_INTERVAL_MS 5000u
 #define WATER_EVENT_RETRY_LIMIT 3u
 
 typedef struct {

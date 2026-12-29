@@ -833,7 +833,7 @@ STATIC VOID_T dp_dispatch_task(VOID_T *arg)
                                  WATER_SETTINGS_KV_RETRY_MS) {
             settings_save();
         }
-        OPERATE_RET fetch_rt = tal_queue_fetch(sg_dp_queue, &msg, 5000u);
+        OPERATE_RET fetch_rt = tal_queue_fetch(sg_dp_queue, &msg, WATER_EVENT_SEND_INTERVAL_MS);
         if (water_app_store_resetting()) continue;
         if (fetch_rt == OPRT_OK) {
             switch (msg.type) {
