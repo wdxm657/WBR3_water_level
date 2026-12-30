@@ -5,7 +5,7 @@
 
 /* 每下降 1 个百分点对应的毫升数；未来改变容量只改这一项。 */
 #ifndef WATER_ML_PER_PERCENT
-#define WATER_ML_PER_PERCENT 18u
+#define WATER_ML_PER_PERCENT 20u
 #endif
 /* 水位原始单位为 0.01 个百分点；容量采用整数 mL，向下取整。 */
 #define WATER_LEVEL_UNITS_PER_PERCENT 100u

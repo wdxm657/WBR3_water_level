@@ -1,0 +1,5 @@
+生产凭证：GdyGpTZA3pPJFY0W
+授权数量：20
+授权日期：20261211 16:20:46
+固件名称：tuyaos_demo_quickstart_water_level_QIO_1.0.1.bin
+模组型号：WBR3
